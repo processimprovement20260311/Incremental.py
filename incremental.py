@@ -591,8 +591,11 @@ def init_cup(state):
         "runners":None,
         "seeds":None,
         "r16":None,
+        "r16_matchups":None,
         "qf":None,
+        "qf_matchups":None,
         "sf":None,
+        "sf_matchups":None,
         "final":None
     }
 
@@ -670,6 +673,12 @@ def finalize_cup_groups(state):
     cup["seeds"]=winners+runners
     cup["stage"]="r16"
     
+    # Pre-generate R16 matchups
+    seeds=cup["seeds"]
+    cup["r16_matchups"]=[
+        (seeds[i], seeds[15-i]) for i in range(8)
+    ]
+    
     return state
 
 def play_bo7(state,hi,lo,tag,idx):
@@ -704,11 +713,16 @@ def step_cup_r16(state):
     if cup["r16"] is not None:
         return state
     
-    seeds=cup["seeds"]
-    
     cup["r16"]=[
-        play_bo7(state,seeds[i],seeds[15-i],"C16",i)
-        for i in range(8)
+        play_bo7(state,hi,lo,"C16",i)
+        for i,(hi,lo) in enumerate(cup["r16_matchups"])
+    ]
+    
+    # Pre-generate QF matchups
+    w=[x["winner"] for x in cup["r16"]]
+    pairs=[(0,7),(3,4),(1,6),(2,5)]
+    cup["qf_matchups"]=[
+        (w[a], w[b]) for a,b in pairs
     ]
     
     cup["stage"]="qf"
@@ -719,12 +733,16 @@ def step_cup_qf(state):
     if cup["qf"] is not None:
         return state
     
-    w=[x["winner"] for x in cup["r16"]]
-    pairs=[(0,7),(3,4),(1,6),(2,5)]
-    
     cup["qf"]=[
-        play_bo7(state,w[a],w[b],"CQF",k)
-        for k,(a,b) in enumerate(pairs)
+        play_bo7(state,hi,lo,"CQF",k)
+        for k,(hi,lo) in enumerate(cup["qf_matchups"])
+    ]
+    
+    # Pre-generate SF matchups
+    w=[x["winner"] for x in cup["qf"]]
+    cup["sf_matchups"]=[
+        (w[0], w[1]),
+        (w[2], w[3])
     ]
     
     cup["stage"]="sf"
@@ -735,11 +753,9 @@ def step_cup_sf(state):
     if cup["sf"] is not None:
         return state
     
-    w=[x["winner"] for x in cup["qf"]]
-    
     cup["sf"]=[
-        play_bo7(state,w[0],w[1],"CSF",0),
-        play_bo7(state,w[2],w[3],"CSF",1)
+        play_bo7(state,hi,lo,"CSF",k)
+        for k,(hi,lo) in enumerate(cup["sf_matchups"])
     ]
     
     cup["stage"]="final"
@@ -776,11 +792,23 @@ def init_soe(state):
     
     substream_shuffle(teams,draw.get("soe_draw"))
     
+    # Pre-generate R32 matchups
+    r32_matchups=[
+        (teams[i*2], teams[i*2+1]) for i in range(len(teams)//2)
+    ]
+    
     return {
         "teams":teams,
         "stage":"r32",
-        "r32":None,"r16":None,"qf":None,
-        "sf":None,"final":None
+        "r32":None,
+        "r32_matchups":r32_matchups,
+        "r16":None,
+        "r16_matchups":None,
+        "qf":None,
+        "qf_matchups":None,
+        "sf":None,
+        "sf_matchups":None,
+        "final":None
     }
 
 def soe_two_leg(state,t1,t2,tag,idx):
@@ -827,27 +855,34 @@ def step_soe(state,stage):
         return state
     
     if stage=="r32":
-        teams=soe["teams"]
+        matchups = soe["r32_matchups"]
         tag="S32"
     else:
         previous={"r16":"r32","qf":"r16","sf":"qf"}[stage]
-        teams=[x["winner"] for x in soe[previous]]
+        matchups = soe[f"{stage}_matchups"]
         tag={"r16":"S16","qf":"SQF","sf":"SSF"}[stage]
-    
-    count=len(teams)//2
     
     soe[stage]=[
         soe_two_leg(
-            state,teams[i*2],teams[i*2+1],tag,i
+            state,hi,lo,tag,i
         )
-        for i in range(count)
+        for i,(hi,lo) in enumerate(matchups)
     ]
     
+    # Pre-generate next stage matchups
+    winners=[x["winner"] for x in soe[stage]]
     next_stage={
         "r32":"r16","r16":"qf","qf":"sf","sf":"final"
-    }
+    }[stage]
     
-    soe["stage"]=next_stage[stage]
+    if next_stage != "final":
+        next_matchups=[
+            (winners[i*2], winners[i*2+1])
+            for i in range(len(winners)//2)
+        ]
+        soe[f"{next_stage}_matchups"]=next_matchups
+    
+    soe["stage"]=next_stage
     
     return state
 
@@ -908,6 +943,12 @@ def init_playoffs(state):
         wc_rng.next_int(0,len(wc_pool)-1)
     ]
     
+    # Pre-generate WC matchups
+    if fmt=="14-Team":
+        wc_pairs=[(seeds[3+i], seeds[14-i]) for i in range(6)]
+    else:
+        wc_pairs=[(seeds[2+i], seeds[13-i]) for i in range(6)]
+    
     return {
         "format":fmt,
         "ranked":ranked,
@@ -916,7 +957,13 @@ def init_playoffs(state):
         "soe_champ":soe_champ,
         "seeds":seeds,
         "stage":"wc",
-        "wc":None,"div":None,"bc":None,"sb":None
+        "wc":None,
+        "wc_matchups":wc_pairs,
+        "div":None,
+        "div_matchups":None,
+        "bc":None,
+        "bc_matchups":None,
+        "sb":None
     }
 
 def step_playoffs(state,stage):
@@ -929,28 +976,20 @@ def step_playoffs(state,stage):
     seed_lk={v:k for k,v in seeds.items()}
     
     if stage=="wc":
-        pairs=(
-            [(3+i,14-i) for i in range(6)]
-            if p["format"]=="14-Team"
-            else [(2+i,13-i) for i in range(6)]
-        )
-        
         p["wc"]=[]
         
-        for i,(hi,lo) in enumerate(pairs):
+        for i,(hi,lo) in enumerate(p["wc_matchups"]):
             subs=game_subs(
                 state["run_seed"],state["season"],"PWC",i
             )
             
             p["wc"].append(sim_game(
-                seeds[hi],seeds[lo],"home",True,subs,
+                hi,lo,"home",True,subs,
                 "playoff_wc","WC","TBD",BASE_RATINGS,
                 state["season"],state["weather"]
             ))
         
-        p["stage"]="div"
-        
-    elif stage=="div":
+        # Pre-generate Divisional matchups
         wc_w=[r["winner"] for r in p["wc"]]
         
         if p["format"]=="14-Team":
@@ -962,22 +1001,29 @@ def step_playoffs(state,stage):
         
         count=4 if p["format"]=="14-Team" else 3
         
+        p["div_matchups"]=[]
+        for i in range(count):
+            p["div_matchups"].append(
+                (teams[i], teams[-1-i])
+            )
+        
+        p["stage"]="div"
+        
+    elif stage=="div":
         p["div"]=[]
         
-        for i in range(count):
+        for i,(hi,lo) in enumerate(p["div_matchups"]):
             subs=game_subs(
                 state["run_seed"],state["season"],"PDIV",i
             )
             
             p["div"].append(sim_game(
-                teams[i],teams[-1-i],"home",True,subs,
+                hi,lo,"home",True,subs,
                 "playoff_div","Div","TBD",BASE_RATINGS,
                 state["season"],state["weather"]
             ))
         
-        p["stage"]="bc"
-        
-    elif stage=="bc":
+        # Pre-generate BC matchups
         winners=[r["winner"] for r in p["div"]]
         
         if p["format"]=="13-Team":
@@ -985,15 +1031,23 @@ def step_playoffs(state,stage):
         
         winners=sorted(winners,key=lambda t:seed_lk[t])
         
+        p["bc_matchups"]=[
+            (winners[0], winners[3]),
+            (winners[1], winners[2])
+        ]
+        
+        p["stage"]="bc"
+        
+    elif stage=="bc":
         p["bc"]=[]
         
-        for i,(a,b) in enumerate([(0,3),(1,2)]):
+        for i,(hi,lo) in enumerate(p["bc_matchups"]):
             subs=game_subs(
                 state["run_seed"],state["season"],"PBC",i
             )
             
             p["bc"].append(sim_game(
-                winners[a],winners[b],"home",True,subs,
+                hi,lo,"home",True,subs,
                 "playoff_bracket","BC","TBD",BASE_RATINGS,
                 state["season"],state["weather"]
             ))
@@ -1105,6 +1159,30 @@ def show_group_tables(cup):
             hide_index=True,
             use_container_width=True
         )
+
+def show_cup_groups_preview(cup):
+    st.markdown("### Group Stage Preview")
+    for gi in range(8):
+        st.markdown(f"**Group {chr(65+gi)}**")
+        st.dataframe(
+            pd.DataFrame([
+                {"Team": t} for t in cup["groups"][gi]
+            ]),
+            hide_index=True,
+            use_container_width=True
+        )
+
+def show_matchups_preview(matchups, label="Upcoming Matchups"):
+    if not matchups:
+        return
+    st.markdown(f"### {label}")
+    st.dataframe(
+        pd.DataFrame([
+            {"Matchup": f"{m[0]} vs {m[1]}"} for m in matchups
+        ]),
+        hide_index=True,
+        use_container_width=True
+    )
 
 # ============================================================
 # STREAMLIT APPLICATION
@@ -1302,8 +1380,12 @@ with tab_live:
                 st.session_state[MODE10_KEY]=s
                 st.rerun()
             
-            st.subheader("Group Standings")
-            show_group_tables(cup)
+            # Show preview if none simulated yet, otherwise show tables
+            if done == 0:
+                show_cup_groups_preview(cup)
+            else:
+                st.subheader("Group Standings")
+                show_group_tables(cup)
             
             if all(cup["group_done"]):
                 if st.button("✅ Finalize Groups → Round of 16"):
@@ -1313,6 +1395,9 @@ with tab_live:
         
         elif cup["stage"]=="r16":
             st.subheader("Round of 16")
+            if cup["r16"] is None:
+                show_matchups_preview(cup["r16_matchups"], "Round of 16 Matchups")
+                
             if st.button("Simulate Round of 16"):
                 s=step_cup_r16(s)
                 st.session_state[MODE10_KEY]=s
@@ -1321,6 +1406,9 @@ with tab_live:
         
         elif cup["stage"]=="qf":
             st.subheader("Quarterfinals")
+            if cup["qf"] is None:
+                show_matchups_preview(cup["qf_matchups"], "Quarterfinal Matchups")
+                
             if st.button("Simulate Quarterfinals"):
                 s=step_cup_qf(s)
                 st.session_state[MODE10_KEY]=s
@@ -1330,6 +1418,9 @@ with tab_live:
         
         elif cup["stage"]=="sf":
             st.subheader("Semifinals")
+            if cup["sf"] is None:
+                show_matchups_preview(cup["sf_matchups"], "Semifinal Matchups")
+                
             if st.button("Simulate Semifinals"):
                 s=step_cup_sf(s)
                 st.session_state[MODE10_KEY]=s
@@ -1383,6 +1474,14 @@ with tab_live:
             
             if soe["stage"] in labels:
                 label=labels[soe["stage"]]
+                
+                # Show matchups preview if not yet simulated
+                if soe[soe["stage"]] is None:
+                    show_matchups_preview(
+                        soe[f"{soe['stage']}_matchups"], 
+                        f"{label} Matchups"
+                    )
+                
                 if st.button(f"Simulate {label}"):
                     s=step_soe(s,soe["stage"])
                     st.session_state[MODE10_KEY]=s
@@ -1446,6 +1545,13 @@ with tab_live:
             
             for key,label in stages:
                 if p["stage"]==key:
+                    # Show matchups preview if not yet simulated
+                    if p[key] is None and key in ["wc", "div", "bc"]:
+                        show_matchups_preview(
+                            p[f"{key}_matchups"],
+                            f"{label} Matchups"
+                        )
+                        
                     if st.button(f"Simulate {label}"):
                         s=step_playoffs(s,key)
                         st.session_state[MODE10_KEY]=s
