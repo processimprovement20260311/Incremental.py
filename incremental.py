@@ -1134,43 +1134,47 @@ def show_stage_games(data):
 
 def show_group_tables(cup):
     for gi in range(8):
+        st.markdown(f"**Group {chr(65+gi)}**")
+        
         if not cup["group_done"][gi]:
-            continue
-        
-        ordered,pts,gd,gf=cup_group_table(cup,gi)
-        
-        st.markdown(f"**Group {chr(65+gi)}**")
-        
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Position":i+1,
-                    "Team":t,
-                    "Points":pts[t],
-                    "GD":gd[t],
-                    "GF":gf[t],
-                    "Status":(
-                        "Group Champion" if i==0 else
-                        "Runner-up" if i==1 else ""
-                    )
-                }
-                for i,t in enumerate(ordered)
-            ]),
-            hide_index=True,
-            use_container_width=True
-        )
-
-def show_cup_groups_preview(cup):
-    st.markdown("### Group Stage Preview")
-    for gi in range(8):
-        st.markdown(f"**Group {chr(65+gi)}**")
-        st.dataframe(
-            pd.DataFrame([
-                {"Team": t} for t in cup["groups"][gi]
-            ]),
-            hide_index=True,
-            use_container_width=True
-        )
+            # Show unplayed group preview
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Position": i+1,
+                        "Team": t,
+                        "Points": 0,
+                        "GD": 0,
+                        "GF": 0,
+                        "Status": ""
+                    }
+                    for i, t in enumerate(cup["groups"][gi])
+                ]),
+                hide_index=True,
+                use_container_width=True
+            )
+        else:
+            # Show simulated group standings
+            ordered,pts,gd,gf=cup_group_table(cup,gi)
+            
+            st.dataframe(
+                pd.DataFrame([
+                    {
+                        "Position":i+1,
+                        "Team":t,
+                        "Points":pts[t],
+                        "GD":gd[t],
+                        "GF":gf[t],
+                        "Status":(
+                            "Group Champion" if i==0 else
+                            "Runner-up" if i==1 else ""
+                        )
+                    }
+                    for i,t in enumerate(ordered)
+                ]),
+                hide_index=True,
+                use_container_width=True
+            )
 
 def show_matchups_preview(matchups, label="Upcoming Matchups"):
     if not matchups:
@@ -1380,12 +1384,8 @@ with tab_live:
                 st.session_state[MODE10_KEY]=s
                 st.rerun()
             
-            # Show preview if none simulated yet, otherwise show tables
-            if done == 0:
-                show_cup_groups_preview(cup)
-            else:
-                st.subheader("Group Standings")
-                show_group_tables(cup)
+            st.subheader("Group Standings")
+            show_group_tables(cup)
             
             if all(cup["group_done"]):
                 if st.button("✅ Finalize Groups → Round of 16"):
