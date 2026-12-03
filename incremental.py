@@ -1265,6 +1265,9 @@ if 'GLOBAL_RATINGS' not in st.session_state:
 if 'history' not in st.session_state:
     st.session_state['history'] = []
 
+if 'next_season' not in st.session_state:
+    st.session_state['next_season'] = 1
+
 with st.sidebar:
     st.header("Simulation Settings")
     
@@ -1300,8 +1303,6 @@ if seed_input.strip():
 if MODE10_KEY not in st.session_state:
     st.session_state[MODE10_KEY]=None
 
-s=st.session_state[MODE10_KEY]
-
 # ============================================================
 # MAIN LOOP & BATCH SIMULATION
 # ============================================================
@@ -1310,40 +1311,60 @@ tabs = st.tabs(["Recent Results", "Historical Archive", "Analytics Dashboard", "
 if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use_container_width=True):
     progress_bar = st.progress(0)
     status_text = st.empty()
-    
-    # Resolve random weather one time per batch
+
+    # Resolve weather once for the batch
     batch_weather = st.session_state['CURRENT_WEATHER']
     if batch_weather == "Random":
         batch_weather = None
 
+    # Resolve master seed once for the batch (carry through all seasons)
+    if master_seed is not None:
+        batch_seed = master_seed
+    else:
+        # Reuse seed from last history entry if continuing; else new random
+        batch_seed = (
+            st.session_state['history'][-1].get("Seed")
+            if st.session_state['history'] else None
+        )
+        if batch_seed is None:
+            batch_seed = random.randint(1, 999999)
+
+    # Defending champ = SB winner of last season in history (or None)
+    defending_champ = (
+        st.session_state['history'][-1]["SB Champ"]
+        if st.session_state['history'] else None
+    )
+
+    start_season = st.session_state['next_season']
+
     for loop_idx in range(sim_count):
-        if s is None:
-            # Start new career
-            seed = (master_seed if master_seed is not None else random.randint(1, 999999))
-            s = m10_new_state(seed, season_num=1, forced_weather=batch_weather)
-        else:
-            # New random seed for next season
-            seed = random.randint(1, 999999)
-            s = m10_new_state(seed, season_num=s["season"], forced_weather=batch_weather)
-            
-        status_text.write(f"Simulating Season {s['season']}...")
-        
+        season_num = start_season + loop_idx
+        status_text.write(f"Simulating Season {season_num}...")
+
+        s = m10_new_state(
+            batch_seed,
+            season_num=season_num,
+            defending_champ=defending_champ,
+            forced_weather=batch_weather,
+        )
+
         # 1. League
         s = m10_step_league(s, 62)
-        ranked, _ = m10_league_table(s)
+        ranked, table = m10_league_table(s)
         s["league_champion"] = ranked[0]
         s["phase"] = "cup"
-        
+
         # 2. Cup
         s["cup"] = init_cup(s)
-        for k in range(8): s = step_cup_group(s, k)
+        for k in range(8):
+            s = step_cup_group(s, k)
         s = finalize_cup_groups(s)
         s = step_cup_r16(s)
         s = step_cup_qf(s)
         s = step_cup_sf(s)
         s = step_cup_final(s)
         s["phase"] = "soe"
-        
+
         # 3. SOE
         s["soe"] = init_soe(s)
         s = step_soe(s, "r32")
@@ -1352,7 +1373,7 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
         s = step_soe(s, "sf")
         s = step_soe_final(s)
         s["phase"] = "playoffs"
-        
+
         # 4. Playoffs
         s["playoffs"] = init_playoffs(s)
         s = step_playoffs(s, "wc")
@@ -1360,21 +1381,22 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
         s = step_playoffs(s, "bc")
         s = step_playoffs(s, "sb")
         s["phase"] = "done"
-        
-        # 5. Evolve Ratings
+
+        # 5. Evolve Ratings (carry forward)
         new_ratings, deltas = evolve_ratings(s)
         st.session_state['GLOBAL_RATINGS'] = new_ratings
-        
+
         # 6. Save History
         st.session_state['history'].append({
-            "Season": s["season"],
+            "Season": season_num,
+            "Seed": batch_seed,
             "League Champ": s["league_champion"],
             "Cup Champ": s["cup"]["final"]["winner"],
             "SOE Champ": s["soe"]["final"]["winner"],
             "SB Champ": s["playoffs"]["sb"]["winner"],
             "Deltas": deltas,
             "Ranked": ranked,
-            "Table": m10_league_table(s)[1],
+            "Table": table,
             "Cup Final": s["cup"]["final"],
             "SOE Final": s["soe"]["final"],
             "SB Final": s["playoffs"]["sb"],
@@ -1382,11 +1404,22 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
             "SOE Data": s["soe"],
             "Playoff Data": s["playoffs"]
         })
-        
+
+        # Advance defending champ for next season's opener
+        defending_champ = s["playoffs"]["sb"]["winner"]
+
         progress_bar.progress((loop_idx + 1) / sim_count)
-    
-    status_text.success("Simulation Complete!")
-    st.session_state[MODE10_KEY] = None # Reset live view to start fresh next time
+
+    st.session_state['next_season'] = start_season + sim_count
+    status_text.success(f"Simulated Seasons {start_season}–{start_season + sim_count - 1}!")
+    st.rerun()
+
+# ---------------- RESET CAREER ----------------
+if st.sidebar.button("🔄 Reset Career (delete all)", use_container_width=True):
+    st.session_state['history'] = []
+    st.session_state['GLOBAL_RATINGS'] = BASE_RATINGS.copy()
+    st.session_state['next_season'] = 1
+    st.session_state[MODE10_KEY] = None
     st.rerun()
 
 # ============================================================
@@ -1423,13 +1456,13 @@ with tabs[1]:
                 show_group_tables(h["Cup Data"])
                 st.write(f"Cup Final: **{h['Cup Final']['winner']}** ({h['Cup Final']['home_team']} {h['Cup Final']['home_score']} - {h['Cup Final']['away_score']} {h['Cup Final']['away_team']})")
             with t3: 
-                # CORRECTED: lowercase keys for SOE stages
+                # Corrected: lowercase keys for SOE stages
                 for r in ["r32", "r16", "qf", "sf"]: 
                     st.markdown(f"**{r.upper()}**")
                     show_series(h["SOE Data"][r])
                 st.write(f"SOE Final: **{h['SOE Final']['winner']}** ({h['SOE Final']['home_team']} {h['SOE Final']['home_score']} - {h['SOE Final']['away_score']} {h['SOE Final']['away_team']})")
             with t4: 
-                # CORRECTED: keys match state dict, and Super Bowl wrapped in a list
+                # Corrected: keys match state dict, and Super Bowl wrapped in a list
                 playoff_stages = [
                     ("Wild Card", "wc"),
                     ("Divisional", "div"),
