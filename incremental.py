@@ -160,7 +160,7 @@ def sim_game(home, away, venue, must_win, subs, comp, rnd, game_date, ratings, s
     
     if is_marquee_game(comp,rnd,game_date):
         weather = "Clear"
-    elif forced_weather:
+    elif forced_weather and forced_weather != "Random":
         weather = forced_weather
     else:
         r = rng.next_float()
@@ -489,7 +489,7 @@ def compute_league_table(schedule, results, tiebreak_rng=None):
 # ============================================================
 # SOE TIE RESOLUTION
 # ============================================================
-def resolve_soe_tie(t1,t2,r1,r2,subs,leg2_date):
+def resolve_soe_tie(t1,t2,r1,r2,subs,leg2_date, forced_weather=None):
     a1=r1["home_score"]+r2["away_score"]
     a2=r1["away_score"]+r2["home_score"]
     
@@ -506,7 +506,7 @@ def resolve_soe_tie(t1,t2,r1,r2,subs,leg2_date):
     game=sim_game(
         t2,t1,"home",True,subs,"soe_r32","L2-OT",
         leg2_date,BASE_RATINGS,0,
-        forced_weather=_CURRENT_WEATHER
+        forced_weather=forced_weather
     )
     
     return game["winner"],True,game
@@ -517,7 +517,7 @@ def resolve_soe_tie(t1,t2,r1,r2,subs,leg2_date):
 def game_subs(seed,season,tag,idx):
     return SubStreams( subseed(seed,f"S{season}:{tag}:{idx}") )
 
-def m10_new_state(seed,season_num=1,defending_champ=None):
+def m10_new_state(seed,season_num=1,defending_champ=None, forced_weather=None):
     master=load_or_build_master_schedule(TEAMS)
     
     schedule=assign_league_dates(
@@ -530,7 +530,7 @@ def m10_new_state(seed,season_num=1,defending_champ=None):
         "run_seed":seed,
         "season":season_num,
         "phase":"league",
-        "weather":None if _CURRENT_WEATHER=="Random" else _CURRENT_WEATHER,
+        "weather":forced_weather,
         "schedule":schedule,
         "league_results":[],
         "league_next_round":1,
@@ -834,7 +834,7 @@ def soe_two_leg(state,t1,t2,tag,idx):
     )
     
     winner,ot,ot_game=resolve_soe_tie(
-        t1,t2,r1,r2,tie_subs,"TBD"
+        t1,t2,r1,r2,tie_subs,"TBD", forced_weather=state["weather"]
     )
     
     a1=r1["home_score"]+r2["away_score"]
@@ -1124,18 +1124,6 @@ def show_series(series):
         use_container_width=True
     )
 
-def show_stage_games(data):
-    if not data:
-        st.info("This stage has not been simulated.")
-        return
-    
-    games=[]
-    
-    for x in data:
-        games.extend(x.get("games",[]))
-    
-    show_games(games)
-
 def show_group_tables(cup):
     for gi in range(8):
         st.markdown(f"**Group {chr(65+gi)}**")
@@ -1304,7 +1292,6 @@ with st.sidebar:
         hide_index=True, use_container_width=True
     )
 
-_CURRENT_WEATHER = st.session_state['CURRENT_WEATHER']
 master_seed=None
 if seed_input.strip():
     try: master_seed=int(seed_input.strip())
@@ -1324,15 +1311,20 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
     progress_bar = st.progress(0)
     status_text = st.empty()
     
+    # Resolve random weather one time per batch
+    batch_weather = st.session_state['CURRENT_WEATHER']
+    if batch_weather == "Random":
+        batch_weather = None
+
     for loop_idx in range(sim_count):
         if s is None:
             # Start new career
             seed = (master_seed if master_seed is not None else random.randint(1, 999999))
-            s = m10_new_state(seed, season_num=1)
+            s = m10_new_state(seed, season_num=1, forced_weather=batch_weather)
         else:
             # New random seed for next season
             seed = random.randint(1, 999999)
-            s = m10_new_state(seed, season_num=s["season"])
+            s = m10_new_state(seed, season_num=s["season"], forced_weather=batch_weather)
             
         status_text.write(f"Simulating Season {s['season']}...")
         
@@ -1425,14 +1417,32 @@ with tabs[1]:
             h = next(x for x in st.session_state['history'] if x["Season"] == sel_season)
             
             t1, t2, t3, t4 = st.tabs(["League Standings", "Cup Bracket", "SOE Bracket", "Playoffs"])
-            with t1: st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
-            with t2: show_group_tables(h["Cup Data"]); st.write(f"Cup Final: **{h['Cup Final']['winner']}** ({h['Cup Final']['home_team']} {h['Cup Final']['home_score']} - {h['Cup Final']['away_score']} {h['Cup Final']['away_team']})")
+            with t1: 
+                st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
+            with t2: 
+                show_group_tables(h["Cup Data"])
+                st.write(f"Cup Final: **{h['Cup Final']['winner']}** ({h['Cup Final']['home_team']} {h['Cup Final']['home_score']} - {h['Cup Final']['away_score']} {h['Cup Final']['away_team']})")
             with t3: 
-                for r in ["R32", "R16", "QF", "SF"]: show_series(h["SOE Data"][r])
+                # CORRECTED: lowercase keys for SOE stages
+                for r in ["r32", "r16", "qf", "sf"]: 
+                    st.markdown(f"**{r.upper()}**")
+                    show_series(h["SOE Data"][r])
                 st.write(f"SOE Final: **{h['SOE Final']['winner']}** ({h['SOE Final']['home_team']} {h['SOE Final']['home_score']} - {h['SOE Final']['away_score']} {h['SOE Final']['away_team']})")
             with t4: 
-                for r in ["Wild Card", "Divisional", "Bracket Championship", "Super Bowl"]:
-                    st.write(f"**{r}**"); show_games(h["Playoff Data"][r])
+                # CORRECTED: keys match state dict, and Super Bowl wrapped in a list
+                playoff_stages = [
+                    ("Wild Card", "wc"),
+                    ("Divisional", "div"),
+                    ("Bracket Championship", "bc"),
+                    ("Super Bowl", "sb")
+                ]
+                for label, key in playoff_stages:
+                    st.markdown(f"**{label}**")
+                    data = h["Playoff Data"][key]
+                    if key == "sb":
+                        show_games([data]) if data else st.info("Not played.")
+                    else:
+                        show_games(data)
         else:
             sel_team = st.selectbox("Select Team", sorted(TEAMS))
             profile_data = []
