@@ -78,9 +78,13 @@ BOTTOM_8 = set(sorted_teams[-8:])
 # 2. SIMULATION
 # ============================================================
 @st.cache_data
-def load_master_schedule(filepath="masterschedule.json"):           
-    with open(filepath, "r") as f: return json.load(f)
-
+def load_master_schedule(filepath="masterschedule.json"):
+    import os
+    # This will print all files in the current directory to the Streamlit Cloud logs
+    print("FILES IN DIRECTORY:", os.listdir())
+    
+    with open(filepath, "r") as f: 
+        return json.load(f)
 def sim_game(home, away, venue, must_win, subs, comp_name, ratings):
     rng = subs.get("league_games")
     hr = ratings[home]; ar = ratings[away]
