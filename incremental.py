@@ -1103,6 +1103,26 @@ def show_games(games):
         use_container_width=True
     )
 
+def show_playoff_games(games):
+    if not games:
+        st.info("No games completed yet.")
+        return
+    
+    rows=[]
+    for g in games:
+        rows.append({
+            "Date": g.get("date", "TBD"),
+            "Matchup": f"{g['away_team']} at {g['home_team']}",
+            "Score": f"{g['away_score']} - {g['home_score']}",
+            "Winner": g["winner"] or "Draw"
+        })
+        
+    st.dataframe(
+        pd.DataFrame(rows),
+        hide_index=True,
+        use_container_width=True
+    )
+
 def show_series(series):
     if not series:
         st.info("No completed matchups yet.")
@@ -1167,14 +1187,34 @@ def show_group_tables(cup):
                 use_container_width=True
             )
 
-def show_matchups_preview(matchups, label="Upcoming Matchups"):
+def show_matchups_preview(matchups, label="Upcoming Matchups", seeds=None):
     if not matchups:
         return
     st.markdown(f"### {label}")
+    
+    rows = []
+    for m in matchups:
+        t1, t2 = m
+        if seeds:
+            s1 = next((k for k, v in seeds.items() if v == t1), "")
+            s2 = next((k for k, v in seeds.items() if v == t2), "")
+            s1_str = f"({s1}) " if s1 else ""
+            s2_str = f"({s2}) " if s2 else ""
+            # Higher seed is home
+            if s1 and s2:
+                if s1 < s2:
+                    matchup_str = f"{s2_str}{t2} at {s1_str}{t1}"
+                else:
+                    matchup_str = f"{s1_str}{t1} at {s2_str}{t2}"
+            else:
+                matchup_str = f"{s1_str}{t1} vs {s2_str}{t2}"
+        else:
+            matchup_str = f"{t1} vs {t2}"
+            
+        rows.append({"Matchup": matchup_str})
+        
     st.dataframe(
-        pd.DataFrame([
-            {"Matchup": f"{m[0]} vs {m[1]}"} for m in matchups
-        ]),
+        pd.DataFrame(rows),
         hide_index=True,
         use_container_width=True
     )
@@ -1278,12 +1318,24 @@ with st.sidebar:
     st.divider()
     
     st.subheader("Team Ratings")
+    
+    # Build and sort ratings for sidebar
+    ratings_list = []
+    for t in TEAMS:
+        base_val = BASE_RATINGS[t].Overall
+        curr_val = st.session_state['GLOBAL_RATINGS'][t].Overall
+        ratings_list.append({
+            "Team": t, 
+            "Base": round(base_val, 2), 
+            "Current": round(curr_val, 2)
+        })
+    
+    df_ratings = pd.DataFrame(ratings_list).sort_values("Current", ascending=False)
+    
     st.dataframe(
-        pd.DataFrame([
-            {"Team":t,"OFF":v.OFF,"DEF":v.DEF,"SPT":v.SPT,"Overall":v.Overall}
-            for t,v in st.session_state['GLOBAL_RATINGS'].items()
-        ]),
-        hide_index=True, use_container_width=True
+        df_ratings,
+        hide_index=True, 
+        use_container_width=True
     )
 
 master_seed=None
@@ -1433,12 +1485,14 @@ with tabs[1]:
                 st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
             with t2: 
                 show_group_tables(h["Cup Data"])
-                st.write(f"Cup Final: **{h['Cup Final']['winner']}** ({h['Cup Final']['home_team']} {h['Cup Final']['home_score']} - {h['Cup Final']['away_score']} {h['Cup Final']['away_team']})")
+                st.write(f"Cup Final: **{h['Cup Final']['winner']}**")
+                show_games([h["Cup Final"]])
             with t3: 
                 for r in ["r32", "r16", "qf", "sf"]: 
                     st.markdown(f"**{r.upper()}**")
                     show_series(h["SOE Data"][r])
-                st.write(f"SOE Final: **{h['SOE Final']['winner']}** ({h['SOE Final']['home_team']} {h['SOE Final']['home_score']} - {h['SOE Final']['away_score']} {h['SOE Final']['away_team']})")
+                st.write(f"SOE Final: **{h['SOE Final']['winner']}**")
+                show_games([h["SOE Final"]])
             with t4: 
                 playoff_stages = [
                     ("Wild Card", "wc"),
@@ -1621,6 +1675,7 @@ with tabs[4]:
                                     st.session_state[LIVE_KEY] = s
                                     st.rerun()
                     
+                    st.write(" ")
                     if st.button("Sim All Groups", key="sim_all_groups"):
                         for gi in range(8):
                             if not s["cup"]["group_done"][gi]:
@@ -1636,54 +1691,67 @@ with tabs[4]:
             with cup_tab2:
                 cup = s["cup"]
                 
-                # R16
-                if cup["r16"] is None:
-                    if cup["seeds"]:
-                        show_matchups_preview(cup["r16_matchups"], "Round of 16 Matchups")
-                        if st.button("Sim R16", key="sim_r16"):
-                            s = step_cup_r16(s)
-                            st.session_state[LIVE_KEY] = s
-                            st.rerun()
-                    else:
-                        st.info("Finish group stage first.")
+                if cup["r16"] is None and cup["seeds"] is None:
+                    st.info("Finish group stage first.")
                 else:
-                    st.markdown("**R16 Results**")
-                    show_series(cup["r16"])
-                    
-                    # QF
-                    if cup["qf"] is None:
-                        show_matchups_preview(cup["qf_matchups"], "Quarterfinal Matchups")
-                        if st.button("Sim QF", key="sim_qf"):
-                            s = step_cup_qf(s)
+                    # Sim Rest for Cup
+                    if cup["final"] is None:
+                        if st.button("⏩ Sim Rest of Cup", key="sim_rest_cup"):
+                            if cup["r16"] is None: s = step_cup_r16(s)
+                            if cup["qf"] is None: s = step_cup_qf(s)
+                            if cup["sf"] is None: s = step_cup_sf(s)
+                            if cup["final"] is None: s = step_cup_final(s)
+                            s["phase"] = "soe"
                             st.session_state[LIVE_KEY] = s
                             st.rerun()
+                    
+                    # R16
+                    if cup["r16"] is None:
+                        if cup["seeds"]:
+                            show_matchups_preview(cup["r16_matchups"], "Round of 16 Matchups")
+                            if st.button("Sim R16", key="sim_r16"):
+                                s = step_cup_r16(s)
+                                st.session_state[LIVE_KEY] = s
+                                st.rerun()
                     else:
-                        st.markdown("**QF Results**")
-                        show_series(cup["qf"])
+                        st.markdown("**R16 Results**")
+                        show_series(cup["r16"])
                         
-                        # SF
-                        if cup["sf"] is None:
-                            show_matchups_preview(cup["sf_matchups"], "Semifinal Matchups")
-                            if st.button("Sim SF", key="sim_sf"):
-                                s = step_cup_sf(s)
+                        # QF
+                        if cup["qf"] is None:
+                            show_matchups_preview(cup["qf_matchups"], "Quarterfinal Matchups")
+                            if st.button("Sim QF", key="sim_qf"):
+                                s = step_cup_qf(s)
                                 st.session_state[LIVE_KEY] = s
                                 st.rerun()
                         else:
-                            st.markdown("**SF Results**")
-                            show_series(cup["sf"])
+                            st.markdown("**QF Results**")
+                            show_series(cup["qf"])
                             
-                            # Final
-                            if cup["final"] is None:
-                                hi = cup["sf"][0]["winner"]
-                                lo = cup["sf"][1]["winner"]
-                                show_matchups_preview([(hi, lo)], "Cup Final")
-                                if st.button("Sim Cup Final", key="sim_cup_final"):
-                                    s = step_cup_final(s)
-                                    s["phase"] = "soe"
+                            # SF
+                            if cup["sf"] is None:
+                                show_matchups_preview(cup["sf_matchups"], "Semifinal Matchups")
+                                if st.button("Sim SF", key="sim_sf"):
+                                    s = step_cup_sf(s)
                                     st.session_state[LIVE_KEY] = s
                                     st.rerun()
                             else:
-                                st.success(f"🏆 Cup Champion: **{cup['final']['winner']}**")
+                                st.markdown("**SF Results**")
+                                show_series(cup["sf"])
+                                
+                                # Final
+                                if cup["final"] is None:
+                                    hi = cup["sf"][0]["winner"]
+                                    lo = cup["sf"][1]["winner"]
+                                    show_matchups_preview([(hi, lo)], "Cup Final")
+                                    if st.button("Sim Cup Final", key="sim_cup_final"):
+                                        s = step_cup_final(s)
+                                        s["phase"] = "soe"
+                                        st.session_state[LIVE_KEY] = s
+                                        st.rerun()
+                                else:
+                                    st.success(f"🏆 Cup Champion: **{cup['final']['winner']}**")
+                                    show_games([cup["final"]])
 
     # --- PHASE 3: SOE ---
     with st.container():
@@ -1699,6 +1767,16 @@ with tabs[4]:
         else:
             soe = s["soe"]
             
+            # Sim Rest for SOE
+            if soe["final"] is None:
+                if st.button("⏩ Sim Rest of SOE", key="sim_rest_soe"):
+                    for stg in ["r32", "r16", "qf", "sf"]:
+                        if s["soe"][stg] is None: s = step_soe(s, stg)
+                    if s["soe"]["final"] is None: s = step_soe_final(s)
+                    s["phase"] = "playoffs"
+                    st.session_state[LIVE_KEY] = s
+                    st.rerun()
+
             for stage in ["r32", "r16", "qf", "sf"]:
                 if soe[stage] is None:
                     show_matchups_preview(soe[f"{stage}_matchups"], f"{stage.upper()} Matchups")
@@ -1723,6 +1801,7 @@ with tabs[4]:
                         st.rerun()
                 else:
                     st.success(f"🥈 SOE Champion: **{soe['final']['winner']}**")
+                    show_games([soe["final"]])
 
     # --- PHASE 4: PLAYOFFS ---
     with st.container():
@@ -1738,9 +1817,23 @@ with tabs[4]:
         else:
             p = s["playoffs"]
             
+            # Show Seeds
+            st.markdown("**Playoff Seeds**")
+            seed_rows = [{"Seed": k, "Team": v} for k, v in sorted(p["seeds"].items())]
+            st.dataframe(pd.DataFrame(seed_rows), hide_index=True, use_container_width=True)
+            
+            # Sim Rest for Playoffs
+            if p["sb"] is None:
+                if st.button("⏩ Sim Rest of Playoffs", key="sim_rest_playoffs"):
+                    for stg in ["wc", "div", "bc", "sb"]:
+                        if s["playoffs"][stg] is None: s = step_playoffs(s, stg)
+                    s["phase"] = "done"
+                    st.session_state[LIVE_KEY] = s
+                    st.rerun()
+
             for stage, label in [("wc", "Wild Card"), ("div", "Divisional"), ("bc", "Bracket Championship")]:
                 if p[stage] is None:
-                    show_matchups_preview(p[f"{stage}_matchups"], f"{label} Matchups")
+                    show_matchups_preview(p[f"{stage}_matchups"], f"{label} Matchups", seeds=p["seeds"])
                     if st.button(f"Sim {label}", key=f"sim_po_{stage}"):
                         s = step_playoffs(s, stage)
                         st.session_state[LIVE_KEY] = s
@@ -1748,13 +1841,13 @@ with tabs[4]:
                     break
                 else:
                     st.markdown(f"**{label} Results**")
-                    show_games(p[stage])
+                    show_playoff_games(p[stage])
             
             # Super Bowl
             if p["bc"] is not None:
                 if p["sb"] is None:
                     w = [x["winner"] for x in p["bc"]]
-                    show_matchups_preview([(w[0], w[1])], "Super Bowl")
+                    show_matchups_preview([(w[0], w[1])], "Super Bowl", seeds=p["seeds"])
                     if st.button("Sim Super Bowl", key="sim_sb"):
                         s = step_playoffs(s, "sb")
                         s["phase"] = "done"
@@ -1762,11 +1855,11 @@ with tabs[4]:
                         st.rerun()
                 else:
                     st.success(f"🏆 Super Bowl Champion: **{p['sb']['winner']}**")
+                    show_playoff_games([p["sb"]])
 
     # --- SEASON COMPLETION ---
     if s["phase"] == "done":
         st.markdown("---")
-        st.balloons()
         st.success("🎉 Season Complete!")
         
         if st.button("Finalize & Save Season", type="primary"):
