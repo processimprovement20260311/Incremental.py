@@ -4,6 +4,9 @@ import json
 import os
 from dataclasses import dataclass
 from datetime import date, timedelta
+import random
+import io
+import zipfile
 
 import streamlit as st
 import pandas as pd
@@ -1268,9 +1271,11 @@ st.caption("Standalone Mode 10 — Incremental Season Engine")
 if 'CURRENT_WEATHER' not in st.session_state:
     st.session_state['CURRENT_WEATHER'] = "Random"
 
-# Global variable to store current ratings
 if 'GLOBAL_RATINGS' not in st.session_state:
     st.session_state['GLOBAL_RATINGS'] = BASE_RATINGS.copy()
+
+if 'history' not in st.session_state:
+    st.session_state['history'] = []
 
 with st.sidebar:
     st.header("Simulation Settings")
@@ -1284,39 +1289,26 @@ with st.sidebar:
         index=["Random","Clear","Extreme Rain","Heavy Snow","Heavy Winds","Extreme Cold"].index(st.session_state['CURRENT_WEATHER'])
     )
     
-    seed_input=st.text_input(
-        "Master seed (blank = automatic)",
-        value=""
-    )
+    seed_input=st.text_input("Master seed (blank = automatic)", value="")
     
+    st.divider()
+    sim_count = st.number_input("Seasons to Simulate at once", min_value=1, max_value=1000, value=1, step=1)
     st.divider()
     
     st.subheader("Team Ratings")
-    
     st.dataframe(
         pd.DataFrame([
-            {
-                "Team":t,
-                "OFF":v.OFF,
-                "DEF":v.DEF,
-                "SPT":v.SPT,
-                "Overall":v.Overall
-            }
+            {"Team":t,"OFF":v.OFF,"DEF":v.DEF,"SPT":v.SPT,"Overall":v.Overall}
             for t,v in st.session_state['GLOBAL_RATINGS'].items()
         ]),
-        hide_index=True,
-        use_container_width=True
+        hide_index=True, use_container_width=True
     )
 
 _CURRENT_WEATHER = st.session_state['CURRENT_WEATHER']
-
 master_seed=None
 if seed_input.strip():
-    try:
-        master_seed=int(seed_input.strip())
-    except ValueError:
-        st.sidebar.error("Seed must be an integer.")
-        st.stop()
+    try: master_seed=int(seed_input.strip())
+    except ValueError: st.sidebar.error("Seed must be an integer."); st.stop()
 
 if MODE10_KEY not in st.session_state:
     st.session_state[MODE10_KEY]=None
@@ -1324,562 +1316,156 @@ if MODE10_KEY not in st.session_state:
 s=st.session_state[MODE10_KEY]
 
 # ============================================================
-# START / RESET
+# MAIN LOOP & BATCH SIMULATION
 # ============================================================
-if s is None:
-    st.info(
-        "Start a new season to begin the incremental simulation. "
-        "You can simulate one round or competition stage at a time."
-    )
-    
-    if st.button("▶ Start New Season",type="primary"):
-        seed=(
-            master_seed if master_seed is not None
-            else int(time.time()*1000)&MASK64
-        )
-        
-        st.session_state[MODE10_KEY]=m10_new_state(seed)
-        
-        st.rerun()
-    
-    st.stop()
+tabs = st.tabs(["Recent Results", "Historical Archive", "Analytics Dashboard", "Download Data", "Live Competition"])
 
-st.caption( f"Seed: {s['run_seed']} | " f"Season: {s['season']} | " f"Phase: {s['phase'].upper()} | " f"Weather: {s['weather'] or 'Random'}" )
-
-if st.button("🔄 Reset Current Season"):
-    st.session_state[MODE10_KEY]=None
+if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use_container_width=True):
+    progress_bar = st.progress(0)
+    status_text = st.empty()
+    
+    for loop_idx in range(sim_count):
+        if s is None:
+            # Start new career
+            seed = (master_seed if master_seed is not None else random.randint(1, 999999))
+            s = m10_new_state(seed, season_num=1)
+        else:
+            # New random seed for next season
+            seed = random.randint(1, 999999)
+            s = m10_new_state(seed, season_num=s["season"])
+            
+        status_text.write(f"Simulating Season {s['season']}...")
+        
+        # 1. League
+        s = m10_step_league(s, 62)
+        ranked, _ = m10_league_table(s)
+        s["league_champion"] = ranked[0]
+        s["phase"] = "cup"
+        
+        # 2. Cup
+        s["cup"] = init_cup(s)
+        for k in range(8): s = step_cup_group(s, k)
+        s = finalize_cup_groups(s)
+        s = step_cup_r16(s)
+        s = step_cup_qf(s)
+        s = step_cup_sf(s)
+        s = step_cup_final(s)
+        s["phase"] = "soe"
+        
+        # 3. SOE
+        s["soe"] = init_soe(s)
+        s = step_soe(s, "r32")
+        s = step_soe(s, "r16")
+        s = step_soe(s, "qf")
+        s = step_soe(s, "sf")
+        s = step_soe_final(s)
+        s["phase"] = "playoffs"
+        
+        # 4. Playoffs
+        s["playoffs"] = init_playoffs(s)
+        s = step_playoffs(s, "wc")
+        s = step_playoffs(s, "div")
+        s = step_playoffs(s, "bc")
+        s = step_playoffs(s, "sb")
+        s["phase"] = "done"
+        
+        # 5. Evolve Ratings
+        new_ratings, deltas = evolve_ratings(s)
+        st.session_state['GLOBAL_RATINGS'] = new_ratings
+        
+        # 6. Save History
+        st.session_state['history'].append({
+            "Season": s["season"],
+            "League Champ": s["league_champion"],
+            "Cup Champ": s["cup"]["final"]["winner"],
+            "SOE Champ": s["soe"]["final"]["winner"],
+            "SB Champ": s["playoffs"]["sb"]["winner"],
+            "Deltas": deltas,
+            "Ranked": ranked,
+            "Table": m10_league_table(s)[1],
+            "Cup Final": s["cup"]["final"],
+            "SOE Final": s["soe"]["final"],
+            "SB Final": s["playoffs"]["sb"],
+            "Cup Data": s["cup"],
+            "SOE Data": s["soe"],
+            "Playoff Data": s["playoffs"]
+        })
+        
+        progress_bar.progress((loop_idx + 1) / sim_count)
+    
+    status_text.success("Simulation Complete!")
+    st.session_state[MODE10_KEY] = None # Reset live view to start fresh next time
     st.rerun()
 
 # ============================================================
-# TOP-LEVEL NAVIGATION
+# RENDER TABS
 # ============================================================
-tab_live,tab_centre=st.tabs([ "🏟️ Live Competition", "📊 Season Results Centre" ])
+with tabs[4]:
+    st.info("Click 'Simulate X Seasons' in the sidebar to run the batch simulation. The live engine is currently ready for a new run.")
 
-# ============================================================
-# LIVE COMPETITION
-# ============================================================
-with tab_live:
-    # --------------------------------------------------------
-    # LEAGUE
-    # --------------------------------------------------------
-    if s["phase"]=="league":
-        st.header("League Phase")
-        nxt=s["league_next_round"]
-        st.write(f"Next round: **{nxt} of 62**")
-        
-        if nxt<=62:
-            target=st.slider(
-                "Simulate through round",
-                nxt,62,min(nxt+4,62)
-            )
-            c1,c2=st.columns(2)
-            
-            if c1.button(f"▶ Simulate through R{target}"):
-                s=m10_step_league(s,target)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            
-            if c2.button("⏩ Finish League Phase"):
-                s=m10_step_league(s,62)
-                ranked,_=m10_league_table(s)
-                s["league_champion"]=ranked[0]
-                s["phase"]="cup"
-                s["cup"]=init_cup(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-        
-        ranked,table=m10_league_table(s)
-        played=len(s["league_results"])//16
-        
-        st.subheader(f"League Standings — {played} Rounds Completed")
-        
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Pos":i+1,
-                    "Team":t,
-                    "W":table[t]["w"],
-                    "D":table[t]["d"],
-                    "L":table[t]["l"],
-                    "Pts":table[t]["pts"],
-                    "GD":table[t]["gd"],
-                    "GF":table[t]["gf"]
-                }
-                for i,t in enumerate(ranked)
-            ]),
-            hide_index=True,
-            use_container_width=True
-        )
-        
-        if s.get("league_champion"):
-            st.success(f"League Champion: {s['league_champion']}")
-        
-        with st.expander("View Completed League Matches"):
-            rounds=sorted(set(
-                r["round_num"] for r in s["league_results"]
-            ))
-            
-            for rn in rounds:
-                st.markdown(f"**Round {rn}**")
-                show_games([
-                    r for r in s["league_results"]
-                    if r["round_num"]==rn
-                ])
-    
-    # --------------------------------------------------------
-    # CUP
-    # --------------------------------------------------------
-    elif s["phase"]=="cup":
-        cup=s["cup"]
-        st.header("Cup Competition")
-        st.write(f"Current Stage: **{cup['stage'].upper()}**")
-        
-        if cup["stage"]=="group":
-            done=sum(cup["group_done"])
-            st.progress(done/8)
-            st.write(f"Groups completed: {done}/8")
-            
-            gsel=st.selectbox(
-                "Select group",
-                [chr(65+i) for i in range(8)]
-            )
-            gi=ord(gsel)-65
-            c1,c2=st.columns(2)
-            
-            if c1.button(f"Simulate Group {gsel}"):
-                s=step_cup_group(s,gi)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            
-            if c2.button("Simulate All Remaining Groups"):
-                for k in range(8):
-                    if not cup["group_done"][k]:
-                        s=step_cup_group(s,k)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            
-            st.subheader("Group Standings")
-            show_group_tables(cup)
-            
-            if all(cup["group_done"]):
-                if st.button("✅ Finalize Groups → Round of 16"):
-                    s=finalize_cup_groups(s)
-                    st.session_state[MODE10_KEY]=s
-                    st.rerun()
-        
-        elif cup["stage"]=="r16":
-            st.subheader("Round of 16")
-            if cup["r16"] is None:
-                show_matchups_preview(cup["r16_matchups"], "Round of 16 Matchups")
-                
-            if st.button("Simulate Round of 16"):
-                s=step_cup_r16(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            show_series(cup["r16"])
-        
-        elif cup["stage"]=="qf":
-            st.subheader("Quarterfinals")
-            if cup["qf"] is None:
-                show_matchups_preview(cup["qf_matchups"], "Quarterfinal Matchups")
-                
-            if st.button("Simulate Quarterfinals"):
-                s=step_cup_qf(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            show_series(cup["r16"])
-            show_series(cup["qf"])
-        
-        elif cup["stage"]=="sf":
-            st.subheader("Semifinals")
-            if cup["sf"] is None:
-                show_matchups_preview(cup["sf_matchups"], "Semifinal Matchups")
-                
-            if st.button("Simulate Semifinals"):
-                s=step_cup_sf(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            show_series(cup["qf"])
-            show_series(cup["sf"])
-        
-        elif cup["stage"]=="final":
-            st.subheader("Cup Final")
-            if st.button("Simulate Cup Final"):
-                s=step_cup_final(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-            show_series(cup["sf"])
-        
-        elif cup["stage"]=="done":
-            f=cup["final"]
-            st.success(f"🏆 Cup Champion: {f['winner']}")
-            show_games([f])
-            if st.button("➡ Proceed to SOE Phase"):
-                s["phase"]="soe"
-                s["soe"]=init_soe(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-    
-    # --------------------------------------------------------
-    # SOE
-    # --------------------------------------------------------
-    elif s["phase"]=="soe":
-        soe=s["soe"]
-        st.header("SOE Competition")
-        st.write(f"Current Stage: **{soe['stage'].upper()}**")
-        
-        if soe["stage"]=="done":
-            f=soe["final"]
-            st.success(f"🏆 SOE Champion: {f['winner']}")
-            show_games([f])
-            if st.button("➡ Proceed to Playoffs"):
-                s["phase"]="playoffs"
-                s["playoffs"]=init_playoffs(s)
-                st.session_state[MODE10_KEY]=s
-                st.rerun()
-        else:
-            stages=[
-                ("r32","Round of 32"),
-                ("r16","Round of 16"),
-                ("qf","Quarterfinals"),
-                ("sf","Semifinals")
-            ]
-            labels=dict(stages)
-            
-            if soe["stage"] in labels:
-                label=labels[soe["stage"]]
-                
-                # Show matchups preview if not yet simulated
-                if soe[soe["stage"]] is None:
-                    show_matchups_preview(
-                        soe[f"{soe['stage']}_matchups"], 
-                        f"{label} Matchups"
-                    )
-                
-                if st.button(f"Simulate {label}"):
-                    s=step_soe(s,soe["stage"])
-                    st.session_state[MODE10_KEY]=s
-                    st.rerun()
-            
-            for key,label in stages:
-                if soe[key]:
-                    with st.expander(label,expanded=(key==soe["stage"])):
-                        show_series(soe[key])
-                        show_stage_games(soe[key])
-            
-            if soe["stage"]=="final":
-                if st.button("Simulate SOE Final"):
-                    s=step_soe_final(s)
-                    st.session_state[MODE10_KEY]=s
-                    st.rerun()
-    
-    # --------------------------------------------------------
-    # PLAYOFFS
-    # --------------------------------------------------------
-    elif s["phase"]=="playoffs":
-        p=s["playoffs"]
-        st.header(f"Playoffs — {p['format']}")
-        st.subheader("Playoff Seeding")
-        
-        st.dataframe(
-            pd.DataFrame([
-                {"Seed":k,"Team":v}
-                for k,v in sorted(p["seeds"].items())
-            ]),
-            hide_index=True,
-            use_container_width=True
-        )
-        
-        if p["stage"]=="done":
-            sb=p["sb"]
-            st.success(f"🏆 SUPER BOWL CHAMPION: {sb['winner']}")
-            show_games([sb])
-            
-            # NEW: Evolve Ratings at the end of the season
-            if st.button("➡ Start Next Season (Evolve Ratings)"):
-                new_ratings, deltas = evolve_ratings(s)
-                st.session_state['GLOBAL_RATINGS'] = new_ratings
-                
-                new_seed=SubStreams(
-                    subseed(
-                        s["run_seed"],
-                        f"S{s['season']+1}:season_roll"
-                    )
-                ).get("league_schedule").next_int(0,2**31-1)
-                
-                st.session_state[MODE10_KEY]=m10_new_state(
-                    new_seed,
-                    season_num=s["season"]+1,
-                    defending_champ=sb["winner"]
-                )
-                st.rerun()
-        else:
-            stages=[
-                ("wc","Wild Card"),
-                ("div","Divisional Round"),
-                ("bc","Bracket Championship"),
-                ("sb","Super Bowl")
-            ]
-            
-            for key,label in stages:
-                if p["stage"]==key:
-                    # Show matchups preview if not yet simulated
-                    if p[key] is None and key in ["wc", "div", "bc"]:
-                        show_matchups_preview(
-                            p[f"{key}_matchups"],
-                            f"{label} Matchups"
-                        )
-                        
-                    if st.button(f"Simulate {label}"):
-                        s=step_playoffs(s,key)
-                        st.session_state[MODE10_KEY]=s
-                        st.rerun()
-                    break
-            
-            for key,label in [
-                ("wc","Wild Card"),
-                ("div","Divisional Round"),
-                ("bc","Bracket Championship"),
-                ("sb","Super Bowl")
-            ]:
-                if p[key]:
-                    with st.expander(label,expanded=(key==p["stage"])):
-                        show_games(
-                            p[key] if isinstance(p[key],list)
-                            else [p[key]]
-                        )
+with tabs[0]:
+    if st.session_state['history']:
+        last = st.session_state['history'][-1]
+        st.header(f"Season {last['Season']} Results")
+        c1, c2 = st.columns(2)
+        with c1: st.success(f"🏆 Super Bowl: **{last['SB Champ']}**"); st.info(f"🥇 League: **{last['League Champ']}**")
+        with c2: st.info(f"🥈 Cup: **{last['Cup Champ']}**"); st.info(f"🥉 SOE: **{last['SOE Champ']}**")
+        df_f = [{"Rank": i+1, "Team": t, "Pts": last["Table"][t]["pts"], "Rating Change": round(last["Deltas"][t], 2)} for i, t in enumerate(last["Ranked"])]
+        st.dataframe(pd.DataFrame(df_f), hide_index=True, use_container_width=True)
+    else:
+        st.info("No seasons simulated yet.")
 
-# ============================================================
-# SEASON RESULTS CENTRE
-# ============================================================
-with tab_centre:
-    st.header("📊 Season Results Centre")
-    st.caption(
-        f"Season {s['season']} — "
-        "Review all completed competitions and match results."
-    )
-    
-    # --------------------------------------------------------
-    # CHAMPIONS SUMMARY
-    # --------------------------------------------------------
-    st.subheader("Competition Champions")
-    
-    league_champ=None
-    cup_champ=None
-    soe_champ=None
-    sb_champ=None
-    
-    if s.get("league_champion"):
-        league_champ=s["league_champion"]
-    elif s["league_next_round"]>62:
-        ranked,_=m10_league_table(s)
-        league_champ=ranked[0]
-    
-    if s["cup"] and s["cup"]["final"]:
-        cup_champ=s["cup"]["final"]["winner"]
-    
-    if s["soe"] and s["soe"]["final"]:
-        soe_champ=s["soe"]["final"]["winner"]
-    
-    if s["playoffs"] and s["playoffs"]["sb"]:
-        sb_champ=s["playoffs"]["sb"]["winner"]
-    
-    champion_data=pd.DataFrame([
-        {"Competition":"League","Champion":league_champ or "Pending"},
-        {"Competition":"Cup","Champion":cup_champ or "Pending"},
-        {"Competition":"SOE","Champion":soe_champ or "Pending"},
-        {"Competition":"Super Bowl","Champion":sb_champ or "Pending"}
-    ])
-    
-    st.dataframe(
-        champion_data,
-        hide_index=True,
-        use_container_width=True
-    )
-    
-    st.divider()
-    
-    # --------------------------------------------------------
-    # LEAGUE RESULTS
-    # --------------------------------------------------------
-    st.subheader("1. League Results")
-    
-    if s["league_results"]:
-        ranked,table=m10_league_table(s)
-        st.write("**League Standings**")
+with tabs[1]:
+    if st.session_state['history']:
+        st.header("📚 Historical Archive")
+        archive_view = st.radio("View Mode", ["Season by Season", "Team Profile"], horizontal=True)
         
-        st.dataframe(
-            pd.DataFrame([
-                {
-                    "Pos":i+1,
-                    "Team":t,
-                    "W":table[t]["w"],
-                    "D":table[t]["d"],
-                    "L":table[t]["l"],
-                    "Pts":table[t]["pts"],
-                    "GD":table[t]["gd"]
-                }
-                for i,t in enumerate(ranked)
-            ]),
-            hide_index=True,
-            use_container_width=True
-        )
-        
-        rounds=sorted(set(
-            r["round_num"] for r in s["league_results"]
-        ))
-        
-        selected_round=st.selectbox(
-            "View League Round",
-            rounds,
-            key="centre_league_round"
-        )
-        
-        show_games([
-            r for r in s["league_results"]
-            if r["round_num"]==selected_round
-        ])
+        if archive_view == "Season by Season":
+            sel_season = st.selectbox("Select Season", sorted([h["Season"] for h in st.session_state['history']], reverse=True))
+            h = next(x for x in st.session_state['history'] if x["Season"] == sel_season)
+            
+            t1, t2, t3, t4 = st.tabs(["League Standings", "Cup Bracket", "SOE Bracket", "Playoffs"])
+            with t1: st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
+            with t2: show_group_tables(h["Cup Data"]); st.write(f"Cup Final: **{h['Cup Final']['winner']}** ({h['Cup Final']['home_team']} {h['Cup Final']['home_score']} - {h['Cup Final']['away_score']} {h['Cup Final']['away_team']})")
+            with t3: 
+                for r in ["R32", "R16", "QF", "SF"]: show_series(h["SOE Data"][r])
+                st.write(f"SOE Final: **{h['SOE Final']['winner']}** ({h['SOE Final']['home_team']} {h['SOE Final']['home_score']} - {h['SOE Final']['away_score']} {h['SOE Final']['away_team']})")
+            with t4: 
+                for r in ["Wild Card", "Divisional", "Bracket Championship", "Super Bowl"]:
+                    st.write(f"**{r}**"); show_games(h["Playoff Data"][r])
+        else:
+            sel_team = st.selectbox("Select Team", sorted(TEAMS))
+            profile_data = []
+            for h in st.session_state['history']:
+                rank = h["Ranked"].index(sel_team) + 1; delta = h["Deltas"][sel_team]
+                cups = [c for c, t in [("League", h["League Champ"]), ("Cup", h["Cup Champ"]), ("SOE", h["SOE Champ"]), ("SB", h["SB Champ"])] if t == sel_team]
+                profile_data.append({"Season": h["Season"], "League Rank": rank, "Rating Change": round(delta, 2), "Championships": ", ".join(cups) if cups else "-"})
+            st.dataframe(pd.DataFrame(profile_data), hide_index=True, use_container_width=True)
     else:
-        st.info("League matches have not started.")
-    
-    st.divider()
-    
-    # --------------------------------------------------------
-    # CUP RESULTS
-    # --------------------------------------------------------
-    st.subheader("2. Cup Results")
-    
-    if s["cup"]:
-        cup=s["cup"]
-        show_group_tables(cup)
-        
-        if cup["winners"]:
-            st.markdown("**Group Champions**")
-            st.dataframe(
-                pd.DataFrame([
-                    {
-                        "Group":chr(65+i),
-                        "Champion":cup["winners"][i],
-                        "Runner-up":cup["runners"][i]
-                    }
-                    for i in range(8)
-                ]),
-                hide_index=True,
-                use_container_width=True
-            )
-        
-        for key,label in [
-            ("r16","Round of 16"),
-            ("qf","Quarterfinals"),
-            ("sf","Semifinals")
-        ]:
-            if cup[key]:
-                with st.expander(label):
-                    show_series(cup[key])
-                    
-                    selected=st.selectbox(
-                        f"View {label} game details",
-                        range(len(cup[key])),
-                        format_func=lambda x:cup[key][x]["matchup"],
-                        key=f"cup_{key}_match"
-                    )
-                    
-                    show_games(cup[key][selected]["games"])
-        
-        if cup["final"]:
-            st.markdown("**Cup Final**")
-            show_games([cup["final"]])
+        st.info("No seasons simulated yet.")
+
+with tabs[2]:
+    if st.session_state['history']:
+        st.header("📊 Analytics Dashboard")
+        roi_data = []
+        for team in TEAMS:
+            wins = [sum(1 for h in st.session_state['history'] if h[k] == team) for k in ["League Champ", "Cup Champ", "SOE Champ", "SB Champ"]]
+            total = sum(wins); net = st.session_state['GLOBAL_RATINGS'][team].Overall - BASE_RATINGS[team].Overall
+            roi_data.append({"Team": team, "Base": round(BASE_RATINGS[team].Overall, 2), "Final": round(st.session_state['GLOBAL_RATINGS'][team].Overall, 2), "Net": round(net, 2), "Lg": wins[0], "Cup": wins[1], "SOE": wins[2], "SB": wins[3], "Total": total, "ROI": round(net / total, 2) if total > 0 else 0})
+        st.dataframe(pd.DataFrame(roi_data).sort_values("Total", ascending=False), hide_index=True, use_container_width=True)
     else:
-        st.info("Cup competition has not started.")
-    
-    st.divider()
-    
-    # --------------------------------------------------------
-    # SOE RESULTS
-    # --------------------------------------------------------
-    st.subheader("3. SOE Results")
-    
-    if s["soe"]:
-        soe=s["soe"]
-        
-        for key,label in [
-            ("r32","Round of 32"),
-            ("r16","Round of 16"),
-            ("qf","Quarterfinals"),
-            ("sf","Semifinals")
-        ]:
-            if soe[key]:
-                with st.expander(label):
-                    show_series(soe[key])
-                    
-                    selected=st.selectbox(
-                        f"View {label} game details",
-                        range(len(soe[key])),
-                        format_func=lambda x:soe[key][x]["matchup"],
-                        key=f"soe_{key}_match"
-                    )
-                    
-                    show_games(soe[key][selected]["games"])
-        
-        if soe["final"]:
-            st.markdown("**SOE Final**")
-            show_games([soe["final"]])
+        st.info("No seasons simulated yet.")
+
+with tabs[3]:
+    st.header("📥 Download Data")
+    if st.session_state['history']:
+        if st.button("Generate CSV ZIP File"):
+            df_sum = pd.DataFrame([{"Season": h["Season"], "League": h["League Champ"], "Cup": h["Cup Champ"], "SOE": h["SOE Champ"], "SB": h["SB Champ"]} for h in st.session_state['history']])
+            df_std = pd.DataFrame([{"Season": h["Season"], "Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"], "Change": h["Deltas"][t]} for h in st.session_state['history'] for i, t in enumerate(h["Ranked"])])
+            df_gm = pd.DataFrame([{"Season": h["Season"], "Phase": p, "Home": h[p]["home_team"], "HomeScore": h[p]["home_score"], "Away": h[p]["away_team"], "AwayScore": h[p]["away_score"], "Winner": h[p]["winner"]} for h in st.session_state['history'] for p in ["Cup Final", "SOE Final", "SB Final"]])
+            zip_buffer = io.BytesIO()
+            with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Summary.csv", df_sum.to_csv(index=False)); zf.writestr("Standings.csv", df_std.to_csv(index=False)); zf.writestr("Finals.csv", df_gm.to_csv(index=False))
+            st.download_button(label="⬇️ Download ZIP", data=zip_buffer.getvalue(), file_name="lct_history.zip", mime="application/zip")
     else:
-        st.info("SOE competition has not started.")
-    
-    st.divider()
-    
-    # --------------------------------------------------------
-    # PLAYOFF RESULTS
-    # --------------------------------------------------------
-    st.subheader("4. Playoff Results")
-    
-    if s["playoffs"]:
-        p=s["playoffs"]
-        st.write(f"**Format: {p['format']}**")
-        st.markdown("**Final Seeding**")
-        
-        st.dataframe(
-            pd.DataFrame([
-                {"Seed":k,"Team":v}
-                for k,v in sorted(p["seeds"].items())
-            ]),
-            hide_index=True,
-            use_container_width=True
-        )
-        
-        for key,label in [
-            ("wc","Wild Card"),
-            ("div","Divisional Round"),
-            ("bc","Bracket Championship"),
-            ("sb","Super Bowl")
-        ]:
-            data=p[key]
-            if data:
-                with st.expander(label,expanded=(key=="sb" and p["stage"]=="done")):
-                    show_games(
-                        data if isinstance(data,list) else [data]
-                    )
-    else:
-        st.info("Playoffs have not started.")
-    
-    st.divider()
-    
-    # --------------------------------------------------------
-    # EXPORT
-    # --------------------------------------------------------
-    st.subheader("5. Export Season Results")
-    
-    export=json.dumps(s,indent=2,default=str)
-    
-    st.download_button(
-        "⬇️ Download Complete Season JSON",
-        export,
-        file_name=f"LCT_Season_{s['season']}_{s['run_seed']}.json",
-        mime="application/json"
-    )
-    
-    st.caption(
-        "The JSON export contains the current simulation state, "
-        "completed results, standings and tournament progression."
-    )
+        st.info("No data to download.")
