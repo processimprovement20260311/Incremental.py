@@ -44,7 +44,7 @@ RAW_RATINGS = {
     "HAL": {"OFF":84,"DEF":88,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
-    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":79}
+    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":77}
 }
 
 BASE_RATINGS = {
@@ -366,24 +366,13 @@ def assign_league_dates(schedule, season_num):
     r33=[g for g in schedule if 33<=g["round"]<=61]
     r62=[g for g in schedule if g["round"]==62]
     
-    # Governance 2.5: Season 1 uses Master Schedule Round 1 fixture. 
-    # Subsequent seasons: defending champ hosts. 
-    # If no defending champ (Season 1 or reset), we need to pick a random game from R1
-    # instead of defaulting to STF's slot.
     if season_num == 1:
-        # Pick a random game from round 1 to be the marquee opener
         opener = random.choice(r1)
     else:
-        # Defending champ should already be home due to build_league_season_schedule
-        # But just in case, find the game involving the defending champ
-        # Actually, build_league_season_schedule ensures the defending champ is home in R1.
-        # So we just find the game where they are home.
-        # If no defending champ is set for some reason, default to random.
         opener = next((g for g in r1 if g["home"] == getattr(assign_league_dates, 'last_champ', None)), random.choice(r1))
 
     opener["date"] = "Mar 03"
     
-    # Remove the opener from the pool so it doesn't get double-dated
     pool=[g for g in r1 if g is not opener] + r2
     
     window=daterange(date(Y,3,4),date(Y,5,22))
@@ -536,8 +525,6 @@ def game_subs(seed,season,tag,idx):
 
 def m10_new_state(seed,season_num=1,defending_champ=None, forced_weather=None):
     master=load_or_build_master_schedule(TEAMS)
-    
-    # Pass defending champ to assign_league_dates so it knows who to make the opener
     assign_league_dates.last_champ = defending_champ
     
     schedule=assign_league_dates(
@@ -744,7 +731,6 @@ def step_cup_r16(state):
     
     # Pre-generate QF matchups
     w=[x["winner"] for x in cup["r16"]]
-    # Governance 3.5: QF A = W1 vs W8; QF B = W4 vs W5; QF C = W2 vs W7; QF D = W3 vs W6
     pairs=[(0,7),(3,4),(1,6),(2,5)]
     cup["qf_matchups"]=[
         (w[a], w[b]) for a,b in pairs
@@ -765,7 +751,6 @@ def step_cup_qf(state):
     
     # Pre-generate SF matchups
     w=[x["winner"] for x in cup["qf"]]
-    # Governance 3.5: SF1 = QF A vs QF B; SF2 = QF C vs QF D
     cup["sf_matchups"]=[
         (w[0], w[1]),
         (w[2], w[3])
@@ -1022,118 +1007,98 @@ def init_playoffs(state):
         "seeds":seeds,
         "qual_reasons":qual_reasons,
         "stage":"wc",
-        "wc":None,
+        "wc":[],
         "wc_matchups":wc_pairs,
-        "div":None,
-        "div_matchups":None,
-        "bc":None,
-        "bc_matchups":None,
-        "sb":None
+        "div":[],
+        "div_matchups":[],
+        "bc":[],
+        "bc_matchups":[],
+        "sb":[],
+        "current_idx": 0
     }
 
-def step_playoffs(state,stage):
-    p=state["playoffs"]
-    seeds=p["seeds"]
+def sim_one_playoff_game(state):
+    p = state["playoffs"]
+    seeds = p["seeds"]
+    stage = p["stage"]
+    idx = p["current_idx"]
     
-    if p[stage] is not None:
+    if stage == "wc":
+        matchups = p["wc_matchups"]
+        comp = "playoff_wc"
+        rnd = "WC"
+    elif stage == "div":
+        matchups = p["div_matchups"]
+        comp = "playoff_div"
+        rnd = "Div"
+    elif stage == "bc":
+        matchups = p["bc_matchups"]
+        comp = "playoff_bracket"
+        rnd = "BC"
+    elif stage == "sb":
+        matchups = p["sb_matchups"] # We'll store this in state
+        comp = "super_bowl"
+        rnd = "SB"
+        
+    if idx >= len(matchups):
+        # Move to next stage
+        if stage == "wc":
+            p["stage"] = "div"
+            wc_w = [g["winner"] for g in p["wc"]]
+            teams = [seeds[1], seeds[2]] + wc_w if p["format"] == "14-Team" else wc_w
+            seed_lk = {v:k for k,v in seeds.items()}
+            teams = sorted(teams, key=lambda t: seed_lk[t])
+            count = 4 if p["format"] == "14-Team" else 3
+            p["div_matchups"] = [(teams[i], teams[-1-i]) for i in range(count)]
+        elif stage == "div":
+            p["stage"] = "bc"
+            winners = [g["winner"] for g in p["div"]]
+            if p["format"] == "13-Team": winners = [seeds[1]] + winners
+            seed_lk = {v:k for k,v in seeds.items()}
+            winners = sorted(winners, key=lambda t: seed_lk[t])
+            p["bc_matchups"] = [(winners[0], winners[3]), (winners[1], winners[2])]
+        elif stage == "bc":
+            p["stage"] = "sb"
+            winners = [g["winner"] for g in p["bc"]]
+            p["sb_matchups"] = [(winners[0], winners[1])]
+        elif stage == "sb":
+            p["stage"] = "done"
+            
+        p["current_idx"] = 0
         return state
+
+    hi, lo = matchups[idx]
+    subs = game_subs(state["run_seed"], state["season"], f"P{stage.upper()}", idx)
     
-    seed_lk={v:k for k,v in seeds.items()}
+    g = sim_game(
+        hi, lo, "home" if stage != "sb" else "neutral", 
+        True, subs, comp, rnd, "TBD", BASE_RATINGS,
+        state["season"], state["weather"]
+    )
     
-    if stage=="wc":
-        p["wc"]=[]
-        
-        for i,(hi,lo) in enumerate(p["wc_matchups"]):
-            subs=game_subs(
-                state["run_seed"],state["season"],"PWC",i
-            )
-            
-            p["wc"].append(sim_game(
-                hi,lo,"home",True,subs,
-                "playoff_wc","WC","TBD",BASE_RATINGS,
-                state["season"],state["weather"]
-            ))
-        
-        # Pre-generate Divisional matchups
-        wc_w=[r["winner"] for r in p["wc"]]
-        
-        if p["format"]=="14-Team":
-            teams=[seeds[1],seeds[2]]+wc_w
-        else:
-            teams=wc_w
-        
-        teams=sorted(teams,key=lambda t:seed_lk[t])
-        
-        count=4 if p["format"]=="14-Team" else 3
-        
-        p["div_matchups"]=[]
-        for i in range(count):
-            p["div_matchups"].append(
-                (teams[i], teams[-1-i])
-            )
-        
-        p["stage"]="div"
-        
-    elif stage=="div":
-        p["div"]=[]
-        
-        for i,(hi,lo) in enumerate(p["div_matchups"]):
-            subs=game_subs(
-                state["run_seed"],state["season"],"PDIV",i
-            )
-            
-            p["div"].append(sim_game(
-                hi,lo,"home",True,subs,
-                "playoff_div","Div","TBD",BASE_RATINGS,
-                state["season"],state["weather"]
-            ))
-        
-        # Pre-generate BC matchups
-        winners=[r["winner"] for r in p["div"]]
-        
-        if p["format"]=="13-Team":
-            winners=[seeds[1]]+winners
-        
-        winners=sorted(winners,key=lambda t:seed_lk[t])
-        
-        p["bc_matchups"]=[
-            (winners[0], winners[3]),
-            (winners[1], winners[2])
-        ]
-        
-        p["stage"]="bc"
-        
-    elif stage=="bc":
-        p["bc"]=[]
-        
-        for i,(hi,lo) in enumerate(p["bc_matchups"]):
-            subs=game_subs(
-                state["run_seed"],state["season"],"PBC",i
-            )
-            
-            p["bc"].append(sim_game(
-                hi,lo,"home",True,subs,
-                "playoff_bracket","BC","TBD",BASE_RATINGS,
-                state["season"],state["weather"]
-            ))
-        
-        p["stage"]="sb"
-        
-    elif stage=="sb":
-        winners=[r["winner"] for r in p["bc"]]
-        
-        subs=game_subs(
-            state["run_seed"],state["season"],"PSB",0
-        )
-        
-        p["sb"]=sim_game(
-            winners[0],winners[1],"neutral",True,subs,
-            "super_bowl","SB","Dec 23",BASE_RATINGS,
-            state["season"],state["weather"]
-        )
-        
-        p["stage"]="done"
+    if stage == "wc": p["wc"].append(g)
+    elif stage == "div": p["div"].append(g)
+    elif stage == "bc": p["bc"].append(g)
+    elif stage == "sb": p["sb"].append(g)
     
+    p["current_idx"] += 1
+    return state
+
+def step_playoffs_rest_of_round(state):
+    p = state["playoffs"]
+    stage = p["stage"]
+    
+    while p["stage"] == stage and p["stage"] != "done":
+        state = sim_one_playoff_game(state)
+        
+    return state
+
+def step_playoffs_entire(state):
+    p = state["playoffs"]
+    
+    while p["stage"] != "done":
+        state = sim_one_playoff_game(state)
+        
     return state
 
 # ============================================================
@@ -1185,8 +1150,8 @@ def update_all_time_stats(history_entry):
             for g in history_entry["Playoff Data"][stage]:
                 season_games.append((g["home_team"], g["away_team"], "Playoffs", g["home_score"], g["away_score"]))
     if history_entry["Playoff Data"]["sb"]:
-        g = history_entry["Playoff Data"]["sb"]
-        season_games.append((g["home_team"], g["away_team"], "Playoffs", g["home_score"], g["away_score"]))
+        for g in history_entry["Playoff Data"]["sb"]:
+            season_games.append((g["home_team"], g["away_team"], "Playoffs", g["home_score"], g["away_score"]))
         
     for h, a, comp, hs, ass in season_games:
         if (h, a) not in stats["H2H"]: stats["H2H"][(h, a)] = {}
@@ -1258,7 +1223,6 @@ def show_series(series, cup_mode=False):
     
     for x in series:
         if cup_mode:
-            # Find the home team from the games
             home_team = x["games"][0]["home_team"] if x["games"] else "?"
             away_team = x["games"][0]["away_team"] if x["games"] else "?"
             matchup_str = f"{away_team} at {home_team}"
@@ -1411,7 +1375,7 @@ def evolve_ratings(state):
     ranked, _ = m10_league_table(state)
     cup_champ = state["cup"]["final"]["winner"] if state["cup"] and state["cup"]["final"] else None
     soe_champ = state["soe"]["final"]["winner"] if state["soe"] and state["soe"]["final"] else None
-    sb_champ = state["playoffs"]["sb"]["winner"] if state["playoffs"] and state["playoffs"]["sb"] else None
+    sb_champ = state["playoffs"]["sb"][0]["winner"] if state["playoffs"] and state["playoffs"]["sb"] else None
     
     expected_ranks = {}
     sorted_base = sorted(TEAMS, key=lambda t: BASE_RATINGS[t].Overall, reverse=True)
@@ -1604,10 +1568,7 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
         s["phase"] = "playoffs"
 
         s["playoffs"] = init_playoffs(s)
-        s = step_playoffs(s, "wc")
-        s = step_playoffs(s, "div")
-        s = step_playoffs(s, "bc")
-        s = step_playoffs(s, "sb")
+        s = step_playoffs_entire(s)
         s["phase"] = "done"
 
         new_ratings, deltas = evolve_ratings(s)
@@ -1619,13 +1580,13 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
             "League Champ": s["league_champion"],
             "Cup Champ": s["cup"]["final"]["winner"],
             "SOE Champ": s["soe"]["final"]["winner"],
-            "SB Champ": s["playoffs"]["sb"]["winner"],
+            "SB Champ": s["playoffs"]["sb"][0]["winner"],
             "Deltas": deltas,
             "Ranked": ranked,
             "Table": table,
             "Cup Final": s["cup"]["final"],
             "SOE Final": s["soe"]["final"],
-            "SB Final": s["playoffs"]["sb"],
+            "SB Final": s["playoffs"]["sb"][0],
             "Cup Data": s["cup"],
             "SOE Data": s["soe"],
             "Playoff Data": s["playoffs"]
@@ -1634,7 +1595,7 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
         st.session_state['history'].append(hist_entry)
         update_all_time_stats(hist_entry)
 
-        defending_champ = s["playoffs"]["sb"]["winner"]
+        defending_champ = s["playoffs"]["sb"][0]["winner"]
 
         progress_bar.progress((loop_idx + 1) / sim_count)
 
@@ -1676,7 +1637,6 @@ with tabs[1]:
         archive_view = st.radio("View Mode", ["Season by Season", "Team Profile"], horizontal=True)
         
         if archive_view == "Season by Season":
-            # Filter by Playoff Format
             format_filter = st.radio("Filter by Playoff Format", ["All", "14-Team", "13-Team"], horizontal=True)
             
             filtered_history = st.session_state['history']
@@ -1724,7 +1684,7 @@ with tabs[1]:
                         st.markdown(f"**{label}**")
                         data = h["Playoff Data"][key]
                         if key == "sb":
-                            show_games([data]) if data else st.info("Not played.")
+                            show_games(data) if data else st.info("Not played.")
                         else:
                             show_games(data)
         else:
@@ -1804,7 +1764,6 @@ with tabs[4]:
     
     live = st.session_state.get(LIVE_KEY)
     
-    # --- START / RESUME BUTTON ---
     if live is None:
         st.info("No season in progress. Start one to take manual control of the simulation.")
         
@@ -1835,12 +1794,10 @@ with tabs[4]:
             
         st.stop()
 
-    # --- LIVE STATE EXISTS ---
     s = live
     st.subheader(f"Season {s['season']} — Live Control")
     st.caption(f"Master Seed: `{s['run_seed']}` | Weather: `{s['weather'] or 'Random'}`")
     
-    # --- PHASE 1: LEAGUE ---
     with st.container():
         st.markdown("### 🏈 League Phase")
         
@@ -1908,7 +1865,6 @@ with tabs[4]:
         else:
             st.info("League has not started yet.")
 
-    # --- PHASE 2: CUP ---
     with st.container():
         st.markdown("### 🏆 Cup")
         
@@ -2022,7 +1978,6 @@ with tabs[4]:
                                     st.success(f"🏆 Cup Champion: **{cup['final']['winner']}**")
                                     show_games([cup["final"]])
 
-    # --- PHASE 3: SOE ---
     with st.container():
         st.markdown("### 🥈 SOE")
         
@@ -2074,7 +2029,6 @@ with tabs[4]:
                     st.success(f"🥈 SOE Champion: **{soe['final']['winner']}**")
                     show_games([soe["final"]])
 
-    # --- PHASE 4: PLAYOFFS ---
     with st.container():
         st.markdown("### 🏆 Playoffs")
         
@@ -2093,54 +2047,50 @@ with tabs[4]:
             seed_rows = [{"Seed": k, "Team": v, "Qualification": p["qual_reasons"][v]} for k, v in sorted(p["seeds"].items())]
             st.dataframe(pd.DataFrame(seed_rows), hide_index=True, use_container_width=True)
             
-            if p["sb"] is None:
-                if st.button("⏩ Sim Rest of Playoffs", key="sim_rest_playoffs"):
-                    for stg in ["wc", "div", "bc", "sb"]:
-                        if s["playoffs"][stg] is None: s = step_playoffs(s, stg)
-                    s["phase"] = "done"
-                    st.session_state[LIVE_KEY] = s
-                    st.rerun()
-
-            for stage, label in [("wc", "Wild Card"), ("div", "Divisional"), ("bc", "Bracket Championship")]:
-                if p[stage] is None:
-                    show_matchup_previews(
-                        p[f"{stage}_matchups"], 
-                        f"{label} Matchups", 
-                        seeds=p["seeds"], 
-                        is_playoff=True, 
-                        p_data=p, 
-                        current_table=table
-                    )
-                    if st.button(f"Sim {label}", key=f"sim_po_{stage}"):
-                        s = step_playoffs(s, stage)
+            if p["stage"] != "done":
+                col1, col2 = st.columns(2)
+                with col1:
+                    if st.button("⏩ Sim Rest of Round", key="sim_rest_round"):
+                        s = step_playoffs_rest_of_round(s)
                         st.session_state[LIVE_KEY] = s
                         st.rerun()
-                    break
-                else:
-                    st.markdown(f"**{label} Results**")
-                    show_playoff_games(p[stage])
-            
-            if p["bc"] is not None:
-                if p["sb"] is None:
-                    w = [x["winner"] for x in p["bc"]]
-                    show_matchup_previews(
-                        [(w[0], w[1])], 
-                        "Super Bowl", 
-                        seeds=p["seeds"], 
-                        is_playoff=True, 
-                        p_data=p, 
-                        current_table=table
-                    )
-                    if st.button("Sim Super Bowl", key="sim_sb"):
-                        s = step_playoffs(s, "sb")
+                with col2:
+                    if st.button("⏩⏩ Sim Rest of Playoffs", key="sim_rest_playoffs"):
+                        s = step_playoffs_entire(s)
                         s["phase"] = "done"
                         st.session_state[LIVE_KEY] = s
                         st.rerun()
-                else:
-                    st.success(f"🏆 Super Bowl Champion: **{p['sb']['winner']}**")
-                    show_playoff_games([p["sb"]])
 
-    # --- SEASON COMPLETION ---
+            for stage, label in [("wc", "Wild Card"), ("div", "Divisional"), ("bc", "Bracket Championship"), ("sb", "Super Bowl")]:
+                if p["stage"] == stage:
+                    if stage == "sb":
+                        matchups = p.get("sb_matchups", [])
+                    else:
+                        matchups = p[f"{stage}_matchups"]
+                        
+                    if p["current_idx"] < len(matchups):
+                        st.markdown(f"### {label} Matchups")
+                        
+                        # Show remaining matchups for this round
+                        remaining = matchups[p["current_idx"]:]
+                        show_matchup_previews(
+                            remaining, 
+                            "Upcoming Games", 
+                            seeds=p["seeds"], 
+                            is_playoff=True, 
+                            p_data=p, 
+                            current_table=table
+                        )
+                        
+                        if st.button(f"Sim Next {label} Game", key=f"sim_po_game_{stage}"):
+                            s = sim_one_playoff_game(s)
+                            st.session_state[LIVE_KEY] = s
+                            st.rerun()
+                    break
+                elif p["stage"] in ["div", "bc", "sb", "done"] and p[stage]:
+                    st.markdown(f"**{label} Results**")
+                    show_playoff_games(p[stage])
+
     if s["phase"] == "done":
         st.markdown("---")
         st.success("🎉 Season Complete!")
@@ -2156,13 +2106,13 @@ with tabs[4]:
                 "League Champ": s["league_champion"],
                 "Cup Champ": s["cup"]["final"]["winner"],
                 "SOE Champ": s["soe"]["final"]["winner"],
-                "SB Champ": s["playoffs"]["sb"]["winner"],
+                "SB Champ": s["playoffs"]["sb"][0]["winner"],
                 "Deltas": deltas,
                 "Ranked": ranked,
                 "Table": table,
                 "Cup Final": s["cup"]["final"],
                 "SOE Final": s["soe"]["final"],
-                "SB Final": s["playoffs"]["sb"],
+                "SB Final": s["playoffs"]["sb"][0],
                 "Cup Data": s["cup"],
                 "SOE Data": s["soe"],
                 "Playoff Data": s["playoffs"]
