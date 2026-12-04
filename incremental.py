@@ -41,7 +41,7 @@ RAW_RATINGS = {
     "GNN": {"OFF":77,"DEF":86,"SPT":81}, "LXI": {"OFF":81,"DEF":76,"SPT":79},
     "SPH": {"OFF":79,"DEF":79,"SPT":75}, "NTL": {"OFF":74,"DEF":81,"SPT":75},
     "JLN": {"OFF":82,"DEF":69,"SPT":82}, "RCH": {"OFF":74,"DEF":80,"SPT":75},
-    "HAL": {"OFF":81,"DEF":87,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
+    "HAL": {"OFF":81,"DEF":84,"SPT":87}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
     "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":72,"SPT":77}
@@ -925,7 +925,6 @@ def init_playoffs(state):
     cup_champ=state["cup"]["final"]["winner"]
     soe_champ=state["soe"]["final"]["winner"]
     
-    # Determine format
     fmt = "13-Team" if league_champ == cup_champ else "14-Team"
     
     champs = []
@@ -936,20 +935,16 @@ def init_playoffs(state):
     total_slots = 13 if fmt == "13-Team" else 14
     at_large_count = total_slots - len(champs) - 1
     
-    # Identify at-large qualifiers (top N available teams from league)
     available = [t for t in ranked if t not in champs]
     at_large_teams = available[:at_large_count]
     
-    # Wild card pool is remaining teams
     wc_pool = available[at_large_count:]
     wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
     wc_team = wc_pool[wc_rng.next_int(0, len(wc_pool)-1)]
     
-    # Assign seeds
     seeds = {}
     qual_reasons = {}
     
-    # 1. Champions get top seeds in priority order
     current_seed = 1
     
     if league_champ == cup_champ and league_champ == soe_champ:
@@ -971,19 +966,16 @@ def init_playoffs(state):
             qual_reasons[soe_champ] = "SOE Champion"
             current_seed += 1
             
-    # 2. Wild Card goes to the highest available seed
     seeds[current_seed] = wc_team
     qual_reasons[wc_team] = "Wild Card"
     current_seed += 1
     
-    # 3. At-large teams fill the rest
     for t in at_large_teams:
         seeds[current_seed] = t
         rank = ranked.index(t) + 1
         qual_reasons[t] = f"League {rank}th Place"
         current_seed += 1
 
-    # Pre-generate WC matchups
     if fmt=="14-Team":
         wc_pairs=[(seeds[3+i], seeds[14-i]) for i in range(6)]
     else:
@@ -1037,7 +1029,6 @@ def sim_one_playoff_game(state):
         date_str = "Dec 23"
         
     if idx >= len(matchups):
-        # Reseed and move to next stage
         seed_lk = {v:k for k,v in seeds.items()}
         
         if stage == "wc":
@@ -2068,7 +2059,12 @@ with tabs[4]:
                         st.session_state[LIVE_KEY] = s
                         st.rerun()
 
+            # Render completed games for all stages up to the current one
             for stage, label in [("wc", "Wild Card"), ("div", "Divisional"), ("bc", "Bracket Championship"), ("sb", "Super Bowl")]:
+                if p[stage]:
+                    st.markdown(f"**{label} Results**")
+                    show_playoff_games(p[stage])
+                
                 if p["stage"] == stage:
                     if stage == "sb":
                         matchups = p.get("sb_matchups", [])
@@ -2093,9 +2089,6 @@ with tabs[4]:
                             st.session_state[LIVE_KEY] = s
                             st.rerun()
                     break
-                elif p["stage"] in ["div", "bc", "sb", "done"] and p[stage]:
-                    st.markdown(f"**{label} Results**")
-                    show_playoff_games(p[stage])
 
     if s["phase"] == "done":
         st.markdown("---")
