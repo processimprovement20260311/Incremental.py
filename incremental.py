@@ -41,10 +41,10 @@ RAW_RATINGS = {
     "GNN": {"OFF":77,"DEF":86,"SPT":81}, "LXI": {"OFF":81,"DEF":76,"SPT":79},
     "SPH": {"OFF":79,"DEF":79,"SPT":75}, "NTL": {"OFF":74,"DEF":81,"SPT":75},
     "JLN": {"OFF":82,"DEF":69,"SPT":82}, "RCH": {"OFF":74,"DEF":80,"SPT":75},
-    "HAL": {"OFF":84,"DEF":88,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
+    "HAL": {"OFF":81,"DEF":87,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
-    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":77}
+    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":71,"SPT":77}
 }
 
 BASE_RATINGS = {
@@ -1040,18 +1040,22 @@ def sim_one_playoff_game(state):
         matchups = p["wc_matchups"]
         comp = "playoff_wc"
         rnd = "WC"
+        date_str = f"Dec {1 + idx}"
     elif stage == "div":
         matchups = p["div_matchups"]
         comp = "playoff_div"
         rnd = "Div"
+        date_str = f"Dec {9 + idx}"
     elif stage == "bc":
         matchups = p["bc_matchups"]
         comp = "playoff_bracket"
         rnd = "BC"
+        date_str = "Dec 15"
     elif stage == "sb":
         matchups = p["sb_matchups"]
         comp = "super_bowl"
         rnd = "SB"
+        date_str = "Dec 23"
         
     if idx >= len(matchups):
         # Reseed and move to next stage
@@ -1066,7 +1070,6 @@ def sim_one_playoff_game(state):
             teams = sorted(teams, key=lambda t: seed_lk[t])
             count = 4 if p["format"] == "14-Team" else 3
             
-            # Top seed hosts lowest, etc.
             p["div_matchups"] = [(teams[i], teams[-1-i]) for i in range(count)]
             
         elif stage == "div":
@@ -1082,8 +1085,6 @@ def sim_one_playoff_game(state):
         elif stage == "bc":
             p["stage"] = "sb"
             winners = [g["winner"] for g in p["bc"]]
-            # Reseeding logic for SB (just to establish home/away if not neutral, 
-            # though SB is neutral, we still order highest to lowest for consistency)
             winners = sorted(winners, key=lambda t: seed_lk[t])
             p["sb_matchups"] = [(winners[0], winners[1])]
             
@@ -1098,7 +1099,7 @@ def sim_one_playoff_game(state):
     
     g = sim_game(
         hi, lo, "home" if stage != "sb" else "neutral", 
-        True, subs, comp, rnd, "TBD", BASE_RATINGS,
+        True, subs, comp, rnd, date_str, BASE_RATINGS,
         state["season"], state["weather"]
     )
     
@@ -1885,7 +1886,11 @@ with tabs[4]:
                             "Score": f"{r['away_score']} - {r['home_score']}",
                             "Winner": r["winner"] or "Draw"
                         })
-                    st.dataframe(pd.DataFrame(logs), hide_index=True, use_container_width=True)
+                    df_logs = pd.DataFrame(logs)
+                    # Sort chronologically using a temporary datetime column
+                    df_logs['temp_date'] = pd.to_datetime('2026 ' + df_logs['Date'], format='%Y %b %d')
+                    df_logs = df_logs.sort_values('temp_date').drop(columns=['temp_date'])
+                    st.dataframe(df_logs, hide_index=True, use_container_width=True)
                 else:
                     st.info("No games simulated yet.")
         else:
