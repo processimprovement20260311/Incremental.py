@@ -44,7 +44,7 @@ RAW_RATINGS = {
     "HAL": {"OFF":81,"DEF":87,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
-    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":71,"SPT":77}
+    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":72,"SPT":77}
 }
 
 BASE_RATINGS = {
@@ -925,84 +925,63 @@ def init_playoffs(state):
     cup_champ=state["cup"]["final"]["winner"]
     soe_champ=state["soe"]["final"]["winner"]
     
-    fmt="13-Team" if league_champ==cup_champ else "14-Team"
+    # Determine format
+    fmt = "13-Team" if league_champ == cup_champ else "14-Team"
     
-    seeds={}
-    qual_reasons={}
+    champs = []
+    for c in [league_champ, cup_champ, soe_champ]:
+        if c not in champs:
+            champs.append(c)
+            
+    total_slots = 13 if fmt == "13-Team" else 14
+    at_large_count = total_slots - len(champs) - 1
     
-    if fmt == "14-Team":
-        seeds[1] = league_champ
+    # Identify at-large qualifiers (top N available teams from league)
+    available = [t for t in ranked if t not in champs]
+    at_large_teams = available[:at_large_count]
+    
+    # Wild card pool is remaining teams
+    wc_pool = available[at_large_count:]
+    wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
+    wc_team = wc_pool[wc_rng.next_int(0, len(wc_pool)-1)]
+    
+    # Assign seeds
+    seeds = {}
+    qual_reasons = {}
+    
+    # 1. Champions get top seeds in priority order
+    current_seed = 1
+    
+    if league_champ == cup_champ and league_champ == soe_champ:
+        seeds[current_seed] = league_champ
+        qual_reasons[league_champ] = "Triple Champion"
+        current_seed += 1
+    else:
+        seeds[current_seed] = league_champ
         qual_reasons[league_champ] = "League Champion"
-        seeds[2] = cup_champ
-        qual_reasons[cup_champ] = "Cup Champion"
+        current_seed += 1
         
-        if soe_champ not in (league_champ, cup_champ):
-            seeds[3] = soe_champ
+        if cup_champ != league_champ:
+            seeds[current_seed] = cup_champ
+            qual_reasons[cup_champ] = "Cup Champion"
+            current_seed += 1
+            
+        if soe_champ != league_champ and soe_champ != cup_champ:
+            seeds[current_seed] = soe_champ
             qual_reasons[soe_champ] = "SOE Champion"
+            current_seed += 1
             
-        # Wild card goes to next available seed
-        available_for_wc = [t for t in ranked if t not in seeds.values()]
-        wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
-        wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
-        
-        next_seed = 4 if soe_champ not in (league_champ, cup_champ) else 3
-        seeds[next_seed] = wc_team
-        qual_reasons[wc_team] = "Wild Card"
-        
-        # Fill rest with next best
-        remaining = [t for t in ranked if t not in seeds.values()]
-        seed_idx = next_seed + 1
-        for t in remaining:
-            if seed_idx > 14: break
-            seeds[seed_idx] = t
-            rank = ranked.index(t) + 1
-            qual_reasons[t] = f"League {rank}th Place"
-            seed_idx += 1
-            
-    else: # 13-Team
-        if league_champ != soe_champ:
-            # Scenario A: League/Cup double champ, different SOE champ
-            seeds[1] = league_champ
-            qual_reasons[league_champ] = "League & Cup Champion"
-            seeds[2] = soe_champ
-            qual_reasons[soe_champ] = "SOE Champion"
-            
-            available_for_wc = [t for t in ranked if t not in seeds.values()]
-            wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
-            wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
-            
-            seeds[3] = wc_team
-            qual_reasons[wc_team] = "Wild Card"
-            
-            remaining = [t for t in ranked if t not in seeds.values()]
-            seed_idx = 4
-            for t in remaining:
-                if seed_idx > 13: break
-                seeds[seed_idx] = t
-                rank = ranked.index(t) + 1
-                qual_reasons[t] = f"League {rank}th Place"
-                seed_idx += 1
-                
-        else:
-            # Scenario B: Triple champ
-            seeds[1] = league_champ
-            qual_reasons[league_champ] = "Triple Champion"
-            
-            available_for_wc = [t for t in ranked if t not in seeds.values()]
-            wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
-            wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
-            
-            seeds[2] = wc_team
-            qual_reasons[wc_team] = "Wild Card"
-            
-            remaining = [t for t in ranked if t not in seeds.values()]
-            seed_idx = 3
-            for t in remaining:
-                if seed_idx > 13: break
-                seeds[seed_idx] = t
-                rank = ranked.index(t) + 1
-                qual_reasons[t] = f"League {rank}th Place"
-                seed_idx += 1
+    # 2. Wild Card goes to the highest available seed
+    seeds[current_seed] = wc_team
+    qual_reasons[wc_team] = "Wild Card"
+    current_seed += 1
+    
+    # 3. At-large teams fill the rest
+    for t in at_large_teams:
+        seeds[current_seed] = t
+        rank = ranked.index(t) + 1
+        qual_reasons[t] = f"League {rank}th Place"
+        current_seed += 1
 
     # Pre-generate WC matchups
     if fmt=="14-Team":
@@ -1065,7 +1044,6 @@ def sim_one_playoff_game(state):
             p["stage"] = "div"
             wc_w = [g["winner"] for g in p["wc"]]
             
-            # Reseeding logic
             teams = [seeds[1], seeds[2]] + wc_w if p["format"] == "14-Team" else wc_w
             teams = sorted(teams, key=lambda t: seed_lk[t])
             count = 4 if p["format"] == "14-Team" else 3
@@ -1078,7 +1056,6 @@ def sim_one_playoff_game(state):
             if p["format"] == "13-Team": 
                 winners = [seeds[1]] + winners
                 
-            # Reseeding logic
             winners = sorted(winners, key=lambda t: seed_lk[t])
             p["bc_matchups"] = [(winners[0], winners[3]), (winners[1], winners[2])]
             
@@ -1887,7 +1864,6 @@ with tabs[4]:
                             "Winner": r["winner"] or "Draw"
                         })
                     df_logs = pd.DataFrame(logs)
-                    # Sort chronologically using a temporary datetime column
                     df_logs['temp_date'] = pd.to_datetime('2026 ' + df_logs['Date'], format='%Y %b %d')
                     df_logs = df_logs.sort_values('temp_date').drop(columns=['temp_date'])
                     st.dataframe(df_logs, hide_index=True, use_container_width=True)
