@@ -44,7 +44,7 @@ RAW_RATINGS = {
     "HAL": {"OFF":84,"DEF":88,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
-    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":89,"DEF":87,"SPT":89}
+    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":77}
 }
 
 BASE_RATINGS = {
