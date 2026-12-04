@@ -44,7 +44,7 @@ RAW_RATINGS = {
     "HAL": {"OFF":84,"DEF":88,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
-    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":77}
+    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":89,"DEF":87,"SPT":89}
 }
 
 BASE_RATINGS = {
@@ -725,6 +725,7 @@ def step_cup_r16(state):
     
     # Pre-generate QF matchups
     w=[x["winner"] for x in cup["r16"]]
+    # Governance 3.5: QF A = W1 vs W8; QF B = W4 vs W5; QF C = W2 vs W7; QF D = W3 vs W6
     pairs=[(0,7),(3,4),(1,6),(2,5)]
     cup["qf_matchups"]=[
         (w[a], w[b]) for a,b in pairs
@@ -745,6 +746,7 @@ def step_cup_qf(state):
     
     # Pre-generate SF matchups
     w=[x["winner"] for x in cup["qf"]]
+    # Governance 3.5: SF1 = QF A vs QF B; SF2 = QF C vs QF D
     cup["sf_matchups"]=[
         (w[0], w[1]),
         (w[2], w[3])
@@ -919,35 +921,73 @@ def init_playoffs(state):
     cup_champ=state["cup"]["final"]["winner"]
     soe_champ=state["soe"]["final"]["winner"]
     
-    champs=[]
-    
-    for c in [league_champ,cup_champ,soe_champ]:
-        if c not in champs:
-            champs.append(c)
-    
     fmt="13-Team" if league_champ==cup_champ else "14-Team"
     
-    seeds={i+1:c for i,c in enumerate(champs)}
+    seeds={}
+    qual_reasons={}
     
-    wc_seed=len(champs)+1
-    total=14 if fmt=="14-Team" else 13
-    slots=total-len(champs)-1
-    
-    available=[t for t in ranked if t not in seeds.values()]
-    
-    for i,t in enumerate(available[:slots]):
-        seeds[wc_seed+1+i]=t
-    
-    wc_pool=[t for t in ranked if t not in seeds.values()]
-    
-    wc_rng=SubStreams(
-        subseed(state["run_seed"],f"S{state['season']}:wc")
-    ).get("wildcard")
-    
-    seeds[wc_seed]=wc_pool[
-        wc_rng.next_int(0,len(wc_pool)-1)
-    ]
-    
+    if fmt == "14-Team":
+        seeds[1] = league_champ
+        qual_reasons[league_champ] = "League Champion"
+        seeds[2] = cup_champ
+        qual_reasons[cup_champ] = "Cup Champion"
+        seeds[3] = soe_champ
+        qual_reasons[soe_champ] = "SOE Champion"
+        
+        # Wild card goes to seed 4
+        available_for_wc = [t for t in ranked if t not in (league_champ, cup_champ, soe_champ)]
+        wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
+        wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
+        
+        seeds[4] = wc_team
+        qual_reasons[wc_team] = "Wild Card"
+        
+        # Fill 5-14 with next best
+        remaining = [t for t in ranked if t not in seeds.values()]
+        for i, t in enumerate(remaining[:10]):
+            seeds[5+i] = t
+            rank = ranked.index(t) + 1
+            qual_reasons[t] = f"League {rank}th Place"
+            
+    else: # 13-Team
+        if league_champ != soe_champ:
+            # Scenario A: League/Cup double champ, different SOE champ
+            seeds[1] = league_champ
+            qual_reasons[league_champ] = "League & Cup Champion"
+            seeds[2] = soe_champ
+            qual_reasons[soe_champ] = "SOE Champion"
+            
+            available_for_wc = [t for t in ranked if t not in (league_champ, soe_champ)]
+            wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
+            wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
+            
+            seeds[3] = wc_team
+            qual_reasons[wc_team] = "Wild Card"
+            
+            remaining = [t for t in ranked if t not in seeds.values()]
+            for i, t in enumerate(remaining[:10]):
+                seeds[4+i] = t
+                rank = ranked.index(t) + 1
+                qual_reasons[t] = f"League {rank}th Place"
+                
+        else:
+            # Scenario B: Triple champ
+            seeds[1] = league_champ
+            qual_reasons[league_champ] = "Triple Champion"
+            
+            available_for_wc = [t for t in ranked if t != league_champ]
+            wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
+            wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
+            
+            seeds[2] = wc_team
+            qual_reasons[wc_team] = "Wild Card"
+            
+            remaining = [t for t in ranked if t not in seeds.values()]
+            for i, t in enumerate(remaining[:11]):
+                seeds[3+i] = t
+                rank = ranked.index(t) + 1
+                qual_reasons[t] = f"League {rank}th Place"
+
     # Pre-generate WC matchups
     if fmt=="14-Team":
         wc_pairs=[(seeds[3+i], seeds[14-i]) for i in range(6)]
@@ -961,6 +1001,7 @@ def init_playoffs(state):
         "cup_champ":cup_champ,
         "soe_champ":soe_champ,
         "seeds":seeds,
+        "qual_reasons":qual_reasons,
         "stage":"wc",
         "wc":None,
         "wc_matchups":wc_pairs,
@@ -1082,36 +1123,26 @@ def step_playoffs(state,stage):
 def update_all_time_stats(history_entry):
     if 'All_Time_Stats' not in st.session_state:
         st.session_state['All_Time_Stats'] = {
-            "H2H": {}, # {(TeamA, TeamB): {"League": (W,L,D), "Playoffs": (W,L,D), "Cup": (W,L,D), "SOE": (W,L,D)}}
+            "H2H": {}, 
             "Titles": {t: {"League": 0, "Cup": 0, "SOE": 0, "SB": 0} for t in TEAMS},
             "Playoff_Apps": {t: 0 for t in TEAMS}
         }
     
     stats = st.session_state['All_Time_Stats']
     
-    # Update Titles
     stats["Titles"][history_entry["League Champ"]]["League"] += 1
     stats["Titles"][history_entry["Cup Champ"]]["Cup"] += 1
     stats["Titles"][history_entry["SOE Champ"]]["SOE"] += 1
     stats["Titles"][history_entry["SB Champ"]]["SB"] += 1
     
-    # Update Playoff Appearances
     for team in history_entry["Playoff Data"]["seeds"].values():
         stats["Playoff_Apps"][team] += 1
         
-    # Compile all games for this season
     season_games = []
     
-    # League
-    for r in history_entry["Table"]: 
-        pass # League games are implicit in the table, we don't have raw logs stored.
-        # We can approximate League H2H from the table if needed, but let's just use bracket/cup games.
-    
-    # Cup Groups
     for r in history_entry["Cup Data"]["group_results"]:
         season_games.append((r["home_team"], r["away_team"], "Cup", r["home_score"], r["away_score"]))
         
-    # Cup Knockouts & Final
     for stage in ["r16", "qf", "sf"]:
         if history_entry["Cup Data"][stage]:
             for series in history_entry["Cup Data"][stage]:
@@ -1121,7 +1152,6 @@ def update_all_time_stats(history_entry):
         g = history_entry["Cup Data"]["final"]
         season_games.append((g["home_team"], g["away_team"], "Cup", g["home_score"], g["away_score"]))
         
-    # SOE
     for stage in ["r32", "r16", "qf", "sf"]:
         if history_entry["SOE Data"][stage]:
             for series in history_entry["SOE Data"][stage]:
@@ -1131,7 +1161,6 @@ def update_all_time_stats(history_entry):
         g = history_entry["SOE Data"]["final"]
         season_games.append((g["home_team"], g["away_team"], "SOE", g["home_score"], g["away_score"]))
         
-    # Playoffs
     for stage in ["wc", "div", "bc"]:
         if history_entry["Playoff Data"][stage]:
             for g in history_entry["Playoff Data"][stage]:
@@ -1140,12 +1169,11 @@ def update_all_time_stats(history_entry):
         g = history_entry["Playoff Data"]["sb"]
         season_games.append((g["home_team"], g["away_team"], "Playoffs", g["home_score"], g["away_score"]))
         
-    # Tally H2H
     for h, a, comp, hs, ass in season_games:
         if (h, a) not in stats["H2H"]: stats["H2H"][(h, a)] = {}
         if (a, h) not in stats["H2H"]: stats["H2H"][(a, h)] = {}
         
-        if comp not in stats["H2H"][(h, a)]: stats["H2H"][(h, a)][comp] = [0, 0, 0] # W, L, D
+        if comp not in stats["H2H"][(h, a)]: stats["H2H"][(h, a)][comp] = [0, 0, 0]
         if comp not in stats["H2H"][(a, h)]: stats["H2H"][(a, h)][comp] = [0, 0, 0]
         
         if hs > ass:
@@ -1171,12 +1199,9 @@ def show_games(games):
     for g in games:
         rows.append({
             "Date":g.get("date","TBD"),
-            "Away":g["away_team"],
-            "Away Score":g["away_score"],
-            "Home":g["home_team"],
-            "Home Score":g["home_score"],
-            "Winner":g["winner"] or "Draw",
-            "Weather":g.get("weather","")
+            "Matchup": f"{g['away_team']} at {g['home_team']}",
+            "Score": f"{g['away_score']} - {g['home_score']}",
+            "Winner":g["winner"] or "Draw"
         })
     
     st.dataframe(
@@ -1319,7 +1344,6 @@ def show_matchup_previews(matchups, label="Upcoming Matchups", seeds=None, is_pl
         else:
             home_team, away_team = t1, t2
             home_seed, away_seed = "", ""
-            s1_str, s2_str = "", ""
 
         title = f"({away_seed}) {away_team} at ({home_seed}) {home_team}" if home_seed else f"{away_team} at {home_team}"
         
@@ -1583,8 +1607,6 @@ if st.sidebar.button(f"▶️ Simulate {sim_count} Seasons", type="primary", use
         }
         
         st.session_state['history'].append(hist_entry)
-        
-        # Update All Time Stats
         update_all_time_stats(hist_entry)
 
         defending_champ = s["playoffs"]["sb"]["winner"]
@@ -1637,6 +1659,11 @@ with tabs[1]:
                 st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
             with t2: 
                 show_group_tables(h["Cup Data"])
+                st.markdown("**Knockout Stage**")
+                for r in ["r16", "qf", "sf"]:
+                    if h["Cup Data"][r]:
+                        st.write(f"{r.upper()}")
+                        show_series(h["Cup Data"][r])
                 st.write(f"Cup Final: **{h['Cup Final']['winner']}**")
                 show_games([h["Cup Final"]])
             with t3: 
@@ -1646,6 +1673,11 @@ with tabs[1]:
                 st.write(f"SOE Final: **{h['SOE Final']['winner']}**")
                 show_games([h["SOE Final"]])
             with t4: 
+                # Format scores as AWAY at HOME
+                st.markdown("**Playoff Seeds & Qualification**")
+                seed_rows = [{"Seed": k, "Team": v, "Qualification": h["Playoff Data"]["qual_reasons"][v]} for k, v in sorted(h["Playoff Data"]["seeds"].items())]
+                st.dataframe(pd.DataFrame(seed_rows), hide_index=True, use_container_width=True)
+                
                 playoff_stages = [
                     ("Wild Card", "wc"),
                     ("Divisional", "div"),
@@ -1663,9 +1695,28 @@ with tabs[1]:
             sel_team = st.selectbox("Select Team", sorted(TEAMS))
             profile_data = []
             for h in st.session_state['history']:
-                rank = h["Ranked"].index(sel_team) + 1; delta = h["Deltas"][sel_team]
+                rank = h["Ranked"].index(sel_team) + 1
+                delta = h["Deltas"][sel_team]
                 cups = [c for c, t in [("League", h["League Champ"]), ("Cup", h["Cup Champ"]), ("SOE", h["SOE Champ"]), ("SB", h["SB Champ"])] if t == sel_team]
-                profile_data.append({"Season": h["Season"], "League Rank": rank, "Rating Change": round(delta, 2), "Championships": ", ".join(cups) if cups else "-"})
+                
+                # Playoff qualification
+                made_playoffs = "No"
+                if sel_team in h["Playoff Data"]["qual_reasons"]:
+                    made_playoffs = h["Playoff Data"]["qual_reasons"][sel_team]
+                elif sel_team == h["League Champ"]:
+                    made_playoffs = "League Champion"
+                elif sel_team == h["Cup Champ"]:
+                    made_playoffs = "Cup Champion"
+                elif sel_team == h["SOE Champ"]:
+                    made_playoffs = "SOE Champion"
+                
+                profile_data.append({
+                    "Season": h["Season"], 
+                    "League Rank": rank, 
+                    "Rating Change": round(delta, 2), 
+                    "Championships": ", ".join(cups) if cups else "-",
+                    "Playoff Qualification": made_playoffs
+                })
             st.dataframe(pd.DataFrame(profile_data), hide_index=True, use_container_width=True)
     else:
         st.info("No seasons simulated yet.")
@@ -1688,7 +1739,7 @@ with tabs[3]:
         if st.button("Generate CSV ZIP File"):
             df_sum = pd.DataFrame([{"Season": h["Season"], "League": h["League Champ"], "Cup": h["Cup Champ"], "SOE": h["SOE Champ"], "SB": h["SB Champ"]} for h in st.session_state['history']])
             df_std = pd.DataFrame([{"Season": h["Season"], "Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"], "Change": h["Deltas"][t]} for h in st.session_state['history'] for i, t in enumerate(h["Ranked"])])
-            df_gm = pd.DataFrame([{"Season": h["Season"], "Phase": p, "Home": h[p]["home_team"], "HomeScore": h[p]["home_score"], "Away": h[p]["away_team"], "AwayScore": h[p]["away_score"], "Winner": h[p]["winner"]} for h in st.session_state['history'] for p in ["Cup Final", "SOE Final", "SB Final"]])
+            df_gm = pd.DataFrame([{"Season": h["Season"], "Phase": p, "Away": h[p]["away_team"], "AwayScore": h[p]["away_score"], "Home": h[p]["home_team"], "HomeScore": h[p]["home_score"], "Winner": h[p]["winner"]} for h in st.session_state['history'] for p in ["Cup Final", "SOE Final", "SB Final"]])
             zip_buffer = io.BytesIO()
             with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("Summary.csv", df_sum.to_csv(index=False)); zf.writestr("Standings.csv", df_std.to_csv(index=False)); zf.writestr("Finals.csv", df_gm.to_csv(index=False))
@@ -1792,7 +1843,6 @@ with tabs[4]:
                 hide_index=True, use_container_width=True
             )
             
-            # NEW: League Game Log
             with st.expander("📜 View League Game Log (All Simulated Games)"):
                 if s["league_results"]:
                     logs = []
@@ -1871,7 +1921,10 @@ with tabs[4]:
                     
                     if cup["r16"] is None:
                         if cup["seeds"]:
-                            show_matchup_previews(cup["r16_matchups"], "Round of 16 Matchups")
+                            st.markdown("### Round of 16 Matchups")
+                            matches = [f"{lo} at {hi}" for hi,lo in cup["r16_matchups"]]
+                            st.dataframe(pd.DataFrame([{"Matchup": m} for m in matches]), hide_index=True, use_container_width=True)
+                            
                             if st.button("Sim R16", key="sim_r16"):
                                 s = step_cup_r16(s)
                                 st.session_state[LIVE_KEY] = s
@@ -1881,7 +1934,10 @@ with tabs[4]:
                         show_series(cup["r16"])
                         
                         if cup["qf"] is None:
-                            show_matchup_previews(cup["qf_matchups"], "Quarterfinal Matchups")
+                            st.markdown("### Quarterfinal Matchups")
+                            matches = [f"{lo} at {hi}" for hi,lo in cup["qf_matchups"]]
+                            st.dataframe(pd.DataFrame([{"Matchup": m} for m in matches]), hide_index=True, use_container_width=True)
+                            
                             if st.button("Sim QF", key="sim_qf"):
                                 s = step_cup_qf(s)
                                 st.session_state[LIVE_KEY] = s
@@ -1891,7 +1947,10 @@ with tabs[4]:
                             show_series(cup["qf"])
                             
                             if cup["sf"] is None:
-                                show_matchup_previews(cup["sf_matchups"], "Semifinal Matchups")
+                                st.markdown("### Semifinal Matchups")
+                                matches = [f"{lo} at {hi}" for hi,lo in cup["sf_matchups"]]
+                                st.dataframe(pd.DataFrame([{"Matchup": m} for m in matches]), hide_index=True, use_container_width=True)
+                                
                                 if st.button("Sim SF", key="sim_sf"):
                                     s = step_cup_sf(s)
                                     st.session_state[LIVE_KEY] = s
@@ -1903,7 +1962,8 @@ with tabs[4]:
                                 if cup["final"] is None:
                                     hi = cup["sf"][0]["winner"]
                                     lo = cup["sf"][1]["winner"]
-                                    show_matchup_previews([(hi, lo)], "Cup Final")
+                                    st.markdown("### Cup Final")
+                                    st.write(f"{hi} vs {lo}")
                                     if st.button("Sim Cup Final", key="sim_cup_final"):
                                         s = step_cup_final(s)
                                         s["phase"] = "soe"
@@ -1938,7 +1998,10 @@ with tabs[4]:
 
             for stage in ["r32", "r16", "qf", "sf"]:
                 if soe[stage] is None:
-                    show_matchup_previews(soe[f"{stage}_matchups"], f"{stage.upper()} Matchups")
+                    st.markdown(f"### {stage.upper()} Matchups")
+                    matches = [f"{t1} vs {t2}" for t1,t2 in soe[f"{stage}_matchups"]]
+                    st.dataframe(pd.DataFrame([{"Matchup": m} for m in matches]), hide_index=True, use_container_width=True)
+                    
                     if st.button(f"Sim {stage.upper()}", key=f"sim_soe_{stage}"):
                         s = step_soe(s, stage)
                         st.session_state[LIVE_KEY] = s
@@ -1951,7 +2014,8 @@ with tabs[4]:
             if all(soe[x] is not None for x in ["r32", "r16", "qf", "sf"]):
                 if soe["final"] is None:
                     w = [x["winner"] for x in soe["sf"]]
-                    show_matchup_previews([(w[0], w[1])], "SOE Final")
+                    st.markdown("### SOE Final")
+                    st.write(f"{w[0]} vs {w[1]}")
                     if st.button("Sim SOE Final", key="sim_soe_final"):
                         s = step_soe_final(s)
                         s["phase"] = "playoffs"
@@ -1977,7 +2041,7 @@ with tabs[4]:
             _, table = m10_league_table(s)
             
             st.markdown("**Playoff Seeds**")
-            seed_rows = [{"Seed": k, "Team": v} for k, v in sorted(p["seeds"].items())]
+            seed_rows = [{"Seed": k, "Team": v, "Qualification": p["qual_reasons"][v]} for k, v in sorted(p["seeds"].items())]
             st.dataframe(pd.DataFrame(seed_rows), hide_index=True, use_container_width=True)
             
             if p["sb"] is None:
@@ -2055,8 +2119,6 @@ with tabs[4]:
                 "Playoff Data": s["playoffs"]
             }
             st.session_state['history'].append(hist_entry)
-            
-            # Update All Time Stats
             update_all_time_stats(hist_entry)
             
             st.session_state['next_season'] += 1
