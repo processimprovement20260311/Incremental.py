@@ -935,23 +935,29 @@ def init_playoffs(state):
         qual_reasons[league_champ] = "League Champion"
         seeds[2] = cup_champ
         qual_reasons[cup_champ] = "Cup Champion"
-        seeds[3] = soe_champ
-        qual_reasons[soe_champ] = "SOE Champion"
         
-        # Wild card goes to seed 4
-        available_for_wc = [t for t in ranked if t not in (league_champ, cup_champ, soe_champ)]
+        if soe_champ not in (league_champ, cup_champ):
+            seeds[3] = soe_champ
+            qual_reasons[soe_champ] = "SOE Champion"
+            
+        # Wild card goes to next available seed
+        available_for_wc = [t for t in ranked if t not in seeds.values()]
         wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
         wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
         
-        seeds[4] = wc_team
+        next_seed = 4 if soe_champ not in (league_champ, cup_champ) else 3
+        seeds[next_seed] = wc_team
         qual_reasons[wc_team] = "Wild Card"
         
-        # Fill 5-14 with next best
+        # Fill rest with next best
         remaining = [t for t in ranked if t not in seeds.values()]
-        for i, t in enumerate(remaining[:10]):
-            seeds[5+i] = t
+        seed_idx = next_seed + 1
+        for t in remaining:
+            if seed_idx > 14: break
+            seeds[seed_idx] = t
             rank = ranked.index(t) + 1
             qual_reasons[t] = f"League {rank}th Place"
+            seed_idx += 1
             
     else: # 13-Team
         if league_champ != soe_champ:
@@ -961,7 +967,7 @@ def init_playoffs(state):
             seeds[2] = soe_champ
             qual_reasons[soe_champ] = "SOE Champion"
             
-            available_for_wc = [t for t in ranked if t not in (league_champ, soe_champ)]
+            available_for_wc = [t for t in ranked if t not in seeds.values()]
             wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
             wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
             
@@ -969,17 +975,20 @@ def init_playoffs(state):
             qual_reasons[wc_team] = "Wild Card"
             
             remaining = [t for t in ranked if t not in seeds.values()]
-            for i, t in enumerate(remaining[:10]):
-                seeds[4+i] = t
+            seed_idx = 4
+            for t in remaining:
+                if seed_idx > 13: break
+                seeds[seed_idx] = t
                 rank = ranked.index(t) + 1
                 qual_reasons[t] = f"League {rank}th Place"
+                seed_idx += 1
                 
         else:
             # Scenario B: Triple champ
             seeds[1] = league_champ
             qual_reasons[league_champ] = "Triple Champion"
             
-            available_for_wc = [t for t in ranked if t != league_champ]
+            available_for_wc = [t for t in ranked if t not in seeds.values()]
             wc_rng = SubStreams(subseed(state["run_seed"], f"S{state['season']}:wc")).get("wildcard")
             wc_team = available_for_wc[wc_rng.next_int(0, len(available_for_wc)-1)]
             
@@ -987,10 +996,13 @@ def init_playoffs(state):
             qual_reasons[wc_team] = "Wild Card"
             
             remaining = [t for t in ranked if t not in seeds.values()]
-            for i, t in enumerate(remaining[:11]):
-                seeds[3+i] = t
+            seed_idx = 3
+            for t in remaining:
+                if seed_idx > 13: break
+                seeds[seed_idx] = t
                 rank = ranked.index(t) + 1
                 qual_reasons[t] = f"League {rank}th Place"
+                seed_idx += 1
 
     # Pre-generate WC matchups
     if fmt=="14-Team":
@@ -1014,6 +1026,7 @@ def init_playoffs(state):
         "bc":[],
         "bc_matchups":[],
         "sb":[],
+        "sb_matchups":[],
         "current_idx": 0
     }
 
@@ -1036,31 +1049,44 @@ def sim_one_playoff_game(state):
         comp = "playoff_bracket"
         rnd = "BC"
     elif stage == "sb":
-        matchups = p["sb_matchups"] # We'll store this in state
+        matchups = p["sb_matchups"]
         comp = "super_bowl"
         rnd = "SB"
         
     if idx >= len(matchups):
-        # Move to next stage
+        # Reseed and move to next stage
+        seed_lk = {v:k for k,v in seeds.items()}
+        
         if stage == "wc":
             p["stage"] = "div"
             wc_w = [g["winner"] for g in p["wc"]]
+            
+            # Reseeding logic
             teams = [seeds[1], seeds[2]] + wc_w if p["format"] == "14-Team" else wc_w
-            seed_lk = {v:k for k,v in seeds.items()}
             teams = sorted(teams, key=lambda t: seed_lk[t])
             count = 4 if p["format"] == "14-Team" else 3
+            
+            # Top seed hosts lowest, etc.
             p["div_matchups"] = [(teams[i], teams[-1-i]) for i in range(count)]
+            
         elif stage == "div":
             p["stage"] = "bc"
             winners = [g["winner"] for g in p["div"]]
-            if p["format"] == "13-Team": winners = [seeds[1]] + winners
-            seed_lk = {v:k for k,v in seeds.items()}
+            if p["format"] == "13-Team": 
+                winners = [seeds[1]] + winners
+                
+            # Reseeding logic
             winners = sorted(winners, key=lambda t: seed_lk[t])
             p["bc_matchups"] = [(winners[0], winners[3]), (winners[1], winners[2])]
+            
         elif stage == "bc":
             p["stage"] = "sb"
             winners = [g["winner"] for g in p["bc"]]
+            # Reseeding logic for SB (just to establish home/away if not neutral, 
+            # though SB is neutral, we still order highest to lowest for consistency)
+            winners = sorted(winners, key=lambda t: seed_lk[t])
             p["sb_matchups"] = [(winners[0], winners[1])]
+            
         elif stage == "sb":
             p["stage"] = "done"
             
@@ -2071,7 +2097,6 @@ with tabs[4]:
                     if p["current_idx"] < len(matchups):
                         st.markdown(f"### {label} Matchups")
                         
-                        # Show remaining matchups for this round
                         remaining = matchups[p["current_idx"]:]
                         show_matchup_previews(
                             remaining, 
