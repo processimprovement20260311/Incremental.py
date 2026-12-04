@@ -44,7 +44,7 @@ RAW_RATINGS = {
     "HAL": {"OFF":84,"DEF":88,"SPT":90}, "SRA": {"OFF":79,"DEF":66,"SPT":77},
     "AMB": {"OFF":69,"DEF":72,"SPT":74}, "CRT": {"OFF":69,"DEF":69,"SPT":75},
     "KEL": {"OFF":72,"DEF":66,"SPT":76}, "KAT": {"OFF":67,"DEF":73,"SPT":79},
-    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":77}
+    "RLY": {"OFF":69,"DEF":61,"SPT":75}, "GRG": {"OFF":69,"DEF":73,"SPT":79}
 }
 
 BASE_RATINGS = {
@@ -350,7 +350,7 @@ def build_league_season_schedule(master, season_num, defending_champ=None):
     
     return schedule
 
-def assign_league_dates(schedule):
+def assign_league_dates(schedule, season_num):
     def daterange(start,end):
         out=[]
         while start<=end:
@@ -366,10 +366,26 @@ def assign_league_dates(schedule):
     r33=[g for g in schedule if 33<=g["round"]<=61]
     r62=[g for g in schedule if g["round"]==62]
     
-    if r1:
-        r1[0]["date"]="Mar 03"
+    # Governance 2.5: Season 1 uses Master Schedule Round 1 fixture. 
+    # Subsequent seasons: defending champ hosts. 
+    # If no defending champ (Season 1 or reset), we need to pick a random game from R1
+    # instead of defaulting to STF's slot.
+    if season_num == 1:
+        # Pick a random game from round 1 to be the marquee opener
+        opener = random.choice(r1)
+    else:
+        # Defending champ should already be home due to build_league_season_schedule
+        # But just in case, find the game involving the defending champ
+        # Actually, build_league_season_schedule ensures the defending champ is home in R1.
+        # So we just find the game where they are home.
+        # If no defending champ is set for some reason, default to random.
+        opener = next((g for g in r1 if g["home"] == getattr(assign_league_dates, 'last_champ', None)), random.choice(r1))
+
+    opener["date"] = "Mar 03"
     
-    pool=r1[1:]+r2
+    # Remove the opener from the pool so it doesn't get double-dated
+    pool=[g for g in r1 if g is not opener] + r2
+    
     window=daterange(date(Y,3,4),date(Y,5,22))
     used={}
     idx=0
@@ -521,10 +537,13 @@ def game_subs(seed,season,tag,idx):
 def m10_new_state(seed,season_num=1,defending_champ=None, forced_weather=None):
     master=load_or_build_master_schedule(TEAMS)
     
+    # Pass defending champ to assign_league_dates so it knows who to make the opener
+    assign_league_dates.last_champ = defending_champ
+    
     schedule=assign_league_dates(
         build_league_season_schedule(
             master,season_num,defending_champ
-        )
+        ), season_num
     )
     
     return {
@@ -1230,7 +1249,7 @@ def show_playoff_games(games):
         use_container_width=True
     )
 
-def show_series(series):
+def show_series(series, cup_mode=False):
     if not series:
         st.info("No completed matchups yet.")
         return
@@ -1238,12 +1257,18 @@ def show_series(series):
     rows=[]
     
     for x in series:
+        if cup_mode:
+            # Find the home team from the games
+            home_team = x["games"][0]["home_team"] if x["games"] else "?"
+            away_team = x["games"][0]["away_team"] if x["games"] else "?"
+            matchup_str = f"{away_team} at {home_team}"
+        else:
+            matchup_str = x["matchup"]
+
         rows.append({
-            "Matchup":x["matchup"],
-            "Winner":x["winner"],
-            "Series/Aggregate":x.get(
-                "series",x.get("aggregate","")
-            )
+            "Matchup": matchup_str,
+            "Winner": x["winner"],
+            "Series/Aggregate": x.get("series", x.get("aggregate",""))
         })
     
     st.dataframe(
@@ -1651,46 +1676,57 @@ with tabs[1]:
         archive_view = st.radio("View Mode", ["Season by Season", "Team Profile"], horizontal=True)
         
         if archive_view == "Season by Season":
-            sel_season = st.selectbox("Select Season", sorted([h["Season"] for h in st.session_state['history']], reverse=True))
-            h = next(x for x in st.session_state['history'] if x["Season"] == sel_season)
+            # Filter by Playoff Format
+            format_filter = st.radio("Filter by Playoff Format", ["All", "14-Team", "13-Team"], horizontal=True)
             
-            t1, t2, t3, t4 = st.tabs(["League Standings", "Cup Bracket", "SOE Bracket", "Playoffs"])
-            with t1: 
-                st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
-            with t2: 
-                show_group_tables(h["Cup Data"])
-                st.markdown("**Knockout Stage**")
-                for r in ["r16", "qf", "sf"]:
-                    if h["Cup Data"][r]:
-                        st.write(f"{r.upper()}")
-                        show_series(h["Cup Data"][r])
-                st.write(f"Cup Final: **{h['Cup Final']['winner']}**")
-                show_games([h["Cup Final"]])
-            with t3: 
-                for r in ["r32", "r16", "qf", "sf"]: 
-                    st.markdown(f"**{r.upper()}**")
-                    show_series(h["SOE Data"][r])
-                st.write(f"SOE Final: **{h['SOE Final']['winner']}**")
-                show_games([h["SOE Final"]])
-            with t4: 
-                # Format scores as AWAY at HOME
-                st.markdown("**Playoff Seeds & Qualification**")
-                seed_rows = [{"Seed": k, "Team": v, "Qualification": h["Playoff Data"]["qual_reasons"][v]} for k, v in sorted(h["Playoff Data"]["seeds"].items())]
-                st.dataframe(pd.DataFrame(seed_rows), hide_index=True, use_container_width=True)
+            filtered_history = st.session_state['history']
+            if format_filter == "14-Team":
+                filtered_history = [h for h in filtered_history if h["Playoff Data"]["format"] == "14-Team"]
+            elif format_filter == "13-Team":
+                filtered_history = [h for h in filtered_history if h["Playoff Data"]["format"] == "13-Team"]
                 
-                playoff_stages = [
-                    ("Wild Card", "wc"),
-                    ("Divisional", "div"),
-                    ("Bracket Championship", "bc"),
-                    ("Super Bowl", "sb")
-                ]
-                for label, key in playoff_stages:
-                    st.markdown(f"**{label}**")
-                    data = h["Playoff Data"][key]
-                    if key == "sb":
-                        show_games([data]) if data else st.info("Not played.")
-                    else:
-                        show_games(data)
+            if not filtered_history:
+                st.warning("No seasons found matching this filter.")
+            else:
+                sel_season = st.selectbox("Select Season", sorted([h["Season"] for h in filtered_history], reverse=True))
+                h = next(x for x in filtered_history if x["Season"] == sel_season)
+                
+                t1, t2, t3, t4 = st.tabs(["League Standings", "Cup Bracket", "SOE Bracket", "Playoffs"])
+                with t1: 
+                    st.dataframe(pd.DataFrame([{"Rank": i+1, "Team": t, "Pts": h["Table"][t]["pts"]} for i, t in enumerate(h["Ranked"])]), hide_index=True, use_container_width=True)
+                with t2: 
+                    show_group_tables(h["Cup Data"])
+                    st.markdown("**Knockout Stage**")
+                    for r in ["r16", "qf", "sf"]:
+                        if h["Cup Data"][r]:
+                            st.write(f"{r.upper()}")
+                            show_series(h["Cup Data"][r], cup_mode=True)
+                    st.write(f"Cup Final: **{h['Cup Final']['winner']}**")
+                    show_games([h["Cup Final"]])
+                with t3: 
+                    for r in ["r32", "r16", "qf", "sf"]: 
+                        st.markdown(f"**{r.upper()}**")
+                        show_series(h["SOE Data"][r])
+                    st.write(f"SOE Final: **{h['SOE Final']['winner']}**")
+                    show_games([h["SOE Final"]])
+                with t4: 
+                    st.markdown("**Playoff Seeds & Qualification**")
+                    seed_rows = [{"Seed": k, "Team": v, "Qualification": h["Playoff Data"]["qual_reasons"][v]} for k, v in sorted(h["Playoff Data"]["seeds"].items())]
+                    st.dataframe(pd.DataFrame(seed_rows), hide_index=True, use_container_width=True)
+                    
+                    playoff_stages = [
+                        ("Wild Card", "wc"),
+                        ("Divisional", "div"),
+                        ("Bracket Championship", "bc"),
+                        ("Super Bowl", "sb")
+                    ]
+                    for label, key in playoff_stages:
+                        st.markdown(f"**{label}**")
+                        data = h["Playoff Data"][key]
+                        if key == "sb":
+                            show_games([data]) if data else st.info("Not played.")
+                        else:
+                            show_games(data)
         else:
             sel_team = st.selectbox("Select Team", sorted(TEAMS))
             profile_data = []
@@ -1699,7 +1735,6 @@ with tabs[1]:
                 delta = h["Deltas"][sel_team]
                 cups = [c for c, t in [("League", h["League Champ"]), ("Cup", h["Cup Champ"]), ("SOE", h["SOE Champ"]), ("SB", h["SB Champ"])] if t == sel_team]
                 
-                # Playoff qualification
                 made_playoffs = "No"
                 if sel_team in h["Playoff Data"]["qual_reasons"]:
                     made_playoffs = h["Playoff Data"]["qual_reasons"][sel_team]
@@ -1728,7 +1763,21 @@ with tabs[2]:
         for team in TEAMS:
             wins = [sum(1 for h in st.session_state['history'] if h[k] == team) for k in ["League Champ", "Cup Champ", "SOE Champ", "SB Champ"]]
             total = sum(wins); net = st.session_state['GLOBAL_RATINGS'][team].Overall - BASE_RATINGS[team].Overall
-            roi_data.append({"Team": team, "Base": round(BASE_RATINGS[team].Overall, 2), "Final": round(st.session_state['GLOBAL_RATINGS'][team].Overall, 2), "Net": round(net, 2), "Lg": wins[0], "Cup": wins[1], "SOE": wins[2], "SB": wins[3], "Total": total, "ROI": round(net / total, 2) if total > 0 else 0})
+            
+            playoff_apps = sum(1 for h in st.session_state['history'] if team in h["Playoff Data"]["seeds"].values())
+            
+            roi_data.append({
+                "Team": team, 
+                "Base": round(BASE_RATINGS[team].Overall, 2), 
+                "Final": round(st.session_state['GLOBAL_RATINGS'][team].Overall, 2), 
+                "Net": round(net, 2), 
+                "Lg": wins[0], 
+                "Cup": wins[1], 
+                "SOE": wins[2], 
+                "SB": wins[3], 
+                "Playoffs": playoff_apps,
+                "Total": total
+            })
         st.dataframe(pd.DataFrame(roi_data).sort_values("Total", ascending=False), hide_index=True, use_container_width=True)
     else:
         st.info("No seasons simulated yet.")
@@ -1931,7 +1980,7 @@ with tabs[4]:
                                 st.rerun()
                     else:
                         st.markdown("**R16 Results**")
-                        show_series(cup["r16"])
+                        show_series(cup["r16"], cup_mode=True)
                         
                         if cup["qf"] is None:
                             st.markdown("### Quarterfinal Matchups")
@@ -1944,7 +1993,7 @@ with tabs[4]:
                                 st.rerun()
                         else:
                             st.markdown("**QF Results**")
-                            show_series(cup["qf"])
+                            show_series(cup["qf"], cup_mode=True)
                             
                             if cup["sf"] is None:
                                 st.markdown("### Semifinal Matchups")
@@ -1957,7 +2006,7 @@ with tabs[4]:
                                     st.rerun()
                             else:
                                 st.markdown("**SF Results**")
-                                show_series(cup["sf"])
+                                show_series(cup["sf"], cup_mode=True)
                                 
                                 if cup["final"] is None:
                                     hi = cup["sf"][0]["winner"]
