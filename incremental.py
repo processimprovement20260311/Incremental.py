@@ -20,49 +20,14 @@ MODE10_KEY = "mode10_season"
 LIVE_KEY = "live_season_state"
 MASK64 = (1 << 64) - 1
 
-# ---- Evolution tuning knobs (all in one place) ----
-EVOLVE_CFG = {
-    # Draft development curve (season N pick contributes in N+1, N+2, N+3)
-    "draft_year1_gain": 1.2,
-    "draft_year2_gain": 0.8,
-    "draft_year3_gain": 0.4,
-    "draft_bust_chance": 0.15,
-    "draft_pick_slots": 10,       # bottom 10 teams get draft picks
-    "draft_pick_scaling": 1.4,    # worst team gets 1.4x, 10th-worst gets ~0.1x
-
-    # Cap / free agency
-    "cap_win_retain": 0.16,       # winning teams spend cap
-    "cap_loss_save": 0.13,        # losing teams accumulate cap
-    "fa_unlock_threshold": 0.50,  # any team with cap >= this can sign FAs
-    "fa_gain_per_cap": 1.10,      # base rating gain per unit cap spent
-    "fa_bad_team_bonus": 1.80,    # multiplier on (1 - win_pct) for bad teams
-    "fa_cap_cost": 0.42,          # cap spent on signing
-
-    # Age wear
-    "age_young_threshold": 26.0,
-    "age_vet_threshold": 29.0,
-    "age_win_young_gain": 0.55,   # young teams gain from winning
-    "age_win_vet_loss_per_yr": 1.25,  # vet teams lose per year above 29 when winning
-    "age_natural_turnover": 0.28,
-
-    # Coaching (multiplier, not flat bonus)
-    "coach_draft_boost": 0.35,    # coach multiplies draft gain by (1 + coach*k)
-    "coach_fa_boost": 0.50,
-    "coach_poach_threshold": 0.045,
-    "coach_poach_chance": 0.30,
-
-    # Cup / SOE wear
-    "cup_deep_run_age_wear": 0.45,
-    "soe_deep_run_age_wear": 0.30,
-    "cup_deep_run_cap_cost": 0.10,
-    "soe_deep_run_cap_cost": 0.08,
-
-    # Soft guardrail (OFF by default — flip on if inflation appears)
-    "enable_soft_guardrail": False,
-    "soft_ceiling_softness": 7.0,
-    "soft_floor_softness": 10.0,
-
-    # Hard clamps (safety net only)
+# ---- Evolution tuning knobs (Option B + Option 1: pure rating evolution) ----
+CYCLE_CFG = {
+    "target_mean": 82.0,        # league center
+    "target_stdev": 12.0,       # locks the 10–14 spread target
+    "drift_rate": 0.18,         # how fast core moves toward era target
+    "era_shift_chance": 0.14,   # ~7-season dynasty/rebuild cycle
+    "form_decay": 0.50,         # momentum fade per offseason
+    "form_cap": 3.0,            # max |form|
     "hard_floor": 40.0,
     "hard_ceiling": 99.0,
 }
@@ -188,7 +153,7 @@ def substream_shuffle(seq, rng):
 
 
 # ============================================================
-# GAME ENGINE (unchanged)
+# GAME ENGINE
 # ============================================================
 COMP_STREAM_MAP = {
     "league": "league_games", "cup_group": "cup_games",
@@ -338,7 +303,7 @@ def sim_game(home, away, venue, must_win, subs, comp, rnd, game_date, ratings, s
 
 
 # ============================================================
-# LEAGUE SCHEDULE (unchanged)
+# LEAGUE SCHEDULE
 # ============================================================
 def circle_method_rounds(teams):
     arr = teams[:]
@@ -511,7 +476,7 @@ def assign_league_dates(schedule, season_num):
 
 
 # ============================================================
-# LEAGUE TABLE (unchanged)
+# LEAGUE TABLE
 # ============================================================
 def compute_league_table(schedule, results, tiebreak_rng=None):
     table = {
@@ -591,7 +556,7 @@ def compute_league_table(schedule, results, tiebreak_rng=None):
 
 
 # ============================================================
-# SOE TIE RESOLUTION (unchanged)
+# SOE TIE RESOLUTION
 # ============================================================
 def resolve_soe_tie(t1, t2, r1, r2, subs, leg2_date, ratings, forced_weather=None, forced_winner=None):
     a1 = r1["home_score"] + r2["away_score"]
@@ -622,7 +587,7 @@ def resolve_soe_tie(t1, t2, r1, r2, subs, leg2_date, ratings, forced_weather=Non
 
 
 # ============================================================
-# MODE 10 STATE MACHINE (unchanged structure)
+# MODE 10 STATE MACHINE
 # ============================================================
 def game_subs(seed, season, tag, idx):
     return SubStreams(subseed(seed, f"S{season}:{tag}:{idx}"))
@@ -659,12 +624,10 @@ def m10_new_state(seed, season_num=1, defending_champ=None, forced_weather=None,
         "cup_overrides": {},
         "soe_overrides": {},
         "playoff_overrides": {},
-        "team_states": None,
     }
 
 
 def m10_step_league(state, upto_round):
-    ensure_team_states(state)
     start = state["league_next_round"]
     ratings = get_season_ratings(state)
 
@@ -1251,329 +1214,143 @@ def step_playoffs_entire(state):
 
 
 # ============================================================
+# REWRITTEN: PURE RATING EVOLUTION (Option B + Option 1)
 # ============================================================
-# REWRITTEN: TEAM ROSTER STATE & RATING EVOLUTION
-# ============================================================
-# ============================================================
-def ensure_team_states(state):
-    ratings = get_season_ratings(state)
-    if "team_states" not in state or state["team_states"] is None:
-        rng = random.Random(subseed(state["run_seed"], f"S{state['season']}:roster_init"))
-        state["team_states"] = {
-            t: {
-                "age": round(rng.uniform(25.5, 29.0), 2),
-                "cap": round(rng.uniform(0.35, 0.75), 2),
-                "coach": round(rng.uniform(-0.03, 0.03), 4),
-                # draft pipeline: list of {gain, year_idx} entries
-                "draft_pipeline": [],
-                "prev_win_pct": 0.50,
-            }
-            for t in TEAMS
-        }
+def _init_team_cycles(seed):
+    """Build a fresh TEAM_CYCLES dict: per-team core/target/form."""
+    rng = random.Random(subseed(seed, "team_cycles_init"))
+    cycles = {}
     for t in TEAMS:
-        if t not in state["team_states"]:
-            state["team_states"][t] = {
-                "age": 27.0, "cap": 0.50, "coach": 0.0,
-                "draft_pipeline": [], "prev_win_pct": 0.50,
-            }
-        st_obj = state["team_states"][t]
-        base_r = ratings[t]
-        eff_shift = st_obj["coach"] * 25.0
-        ratings[t] = Ratings(
-            OFF=round(clamp(base_r.OFF + eff_shift, 40.0, 99.0), 2),
-            DEF=round(clamp(base_r.DEF + eff_shift, 40.0, 99.0), 2),
-            SPT=round(clamp(base_r.SPT + eff_shift, 40.0, 99.0), 2),
-            Overall=round(clamp(base_r.Overall + eff_shift, 40.0, 99.0), 2),
-        )
-    return state["team_states"]
+        target = rng.gauss(CYCLE_CFG["target_mean"], CYCLE_CFG["target_stdev"])
+        target = clamp(target, CYCLE_CFG["hard_floor"], CYCLE_CFG["hard_ceiling"])
+        cycles[t] = {
+            "core": round(BASE_RATINGS[t].Overall, 4),
+            "target": round(target, 4),
+            "form": 0.0,
+        }
+    return cycles
 
 
-def _compute_perf_deltas(state, current_ratings):
-    """Peer-weighted league results + Cup/SOE/Playoff multipliers. No expectation subtraction."""
-    perf_delta = {t: 0.0 for t in TEAMS}
-    upset_earned = {t: 0.0 for t in TEAMS}
+def _get_team_cycles(state):
+    """Fetch persistent TEAM_CYCLES, initializing on first use."""
+    if "TEAM_CYCLES" not in st.session_state or st.session_state["TEAM_CYCLES"] is None:
+        seed = state.get("run_seed", 1)
+        st.session_state["TEAM_CYCLES"] = _init_team_cycles(seed)
+    return st.session_state["TEAM_CYCLES"]
 
-    # --- League games: peer-weighted, paired so net zero within window ---
-    for r in state.get("league_results", []):
-        if r.get("competition") != "league":
-            continue
-        h, a = r["home_team"], r["away_team"]
-        hs, ass = r["home_score"], r["away_score"]
-        if hs == ass:
-            continue
-        w, l = (h, a) if hs > ass else (a, h)
-        rw, rl = current_ratings[w].Overall, current_ratings[l].Overall
-        gap = abs(rw - rl)
 
-        if gap <= 7.0:
-            perf_delta[w] += 0.035
-            perf_delta[l] -= 0.035
-        elif rw < rl - 7.0:
-            if upset_earned[w] < 0.50:
-                step = min(0.10, 0.50 - upset_earned[w])
-                upset_earned[w] += step
-                perf_delta[w] += step
-                perf_delta[l] -= step
-        else:
-            perf_delta[w] += 0.004
-            perf_delta[l] -= 0.004
-
-    # --- Cup / SOE / Playoffs: reward advancing, NOT penalty for not winning ---
-    def add_advancement(team, stage_weight):
-        if team:
-            perf_delta[team] += stage_weight
-
-    if state.get("cup"):
-        cup = state["cup"]
-        for series in (cup.get("r16") or []):
-            add_advancement(series["winner"], 0.10)
-        for series in (cup.get("qf") or []):
-            add_advancement(series["winner"], 0.15)
-        for series in (cup.get("sf") or []):
-            add_advancement(series["winner"], 0.20)
-        if cup.get("final"):
-            add_advancement(cup["final"]["winner"], 0.35)
-
-    if state.get("soe"):
-        soe = state["soe"]
-        for stage, w in [("r32", 0.08), ("r16", 0.10), ("qf", 0.15), ("sf", 0.20)]:
-            for series in (soe.get(stage) or []):
-                add_advancement(series["winner"], w)
-        if soe.get("final"):
-            add_advancement(soe["final"]["winner"], 0.30)
-
-    if state.get("playoffs"):
-        p = state["playoffs"]
-        for g in p.get("wc") or []:
-            add_advancement(g["winner"], 0.06)
-        for g in p.get("div") or []:
-            add_advancement(g["winner"], 0.10)
-        for g in p.get("bc") or []:
-            add_advancement(g["winner"], 0.18)
-        for g in p.get("sb") or []:
-            add_advancement(g["winner"], 0.50)
-
-    # --- League champion trophy bonus (small, not expectation-based) ---
+def _compute_title_bonus(state):
+    """Small form bump for silverware. Returns {team: bonus}."""
+    bonus = {t: 0.0 for t in TEAMS}
     if state.get("league_champion"):
-        perf_delta[state["league_champion"]] += 0.20
-
-    return perf_delta
-
-
-def _count_deep_runs(state):
-    """Return {team: (cup_depth, soe_depth)} where depth = number of rounds won."""
-    cup_depth = {t: 0 for t in TEAMS}
-    soe_depth = {t: 0 for t in TEAMS}
-
-    if state.get("cup"):
-        cup = state["cup"]
-        for stage, w in [("r16", 1), ("qf", 1), ("sf", 1)]:
-            for series in (cup.get(stage) or []):
-                cup_depth[series["winner"]] += w
-        if cup.get("final"):
-            cup_depth[cup["final"]["winner"]] += 1
-
-    if state.get("soe"):
-        soe = state["soe"]
-        for stage in ["r32", "r16", "qf", "sf"]:
-            for series in (soe.get(stage) or []):
-                soe_depth[series["winner"]] += 1
-        if soe.get("final"):
-            soe_depth[soe["final"]["winner"]] += 1
-
-    return cup_depth, soe_depth
-
-
-def _apply_soft_guardrail(delta, prev_ov):
-    """Diminishing returns near tails. Only applied if enabled in EVOLVE_CFG."""
-    if not EVOLVE_CFG["enable_soft_guardrail"]:
-        return delta
-    ceiling = EVOLVE_CFG["hard_ceiling"]
-    floor = EVOLVE_CFG["hard_floor"]
-    if delta > 0 and prev_ov > ceiling - EVOLVE_CFG["soft_ceiling_softness"]:
-        room = max(0.0, (ceiling - prev_ov) / EVOLVE_CFG["soft_ceiling_softness"])
-        delta *= clamp(room, 0.0, 1.0)
-    elif delta < 0 and prev_ov < floor + EVOLVE_CFG["soft_floor_softness"]:
-        room = max(0.0, (prev_ov - floor) / EVOLVE_CFG["soft_floor_softness"])
-        delta *= clamp(room, 0.0, 1.0)
-    return delta
+        bonus[state["league_champion"]] += 0.35
+    if state.get("cup") and state["cup"].get("final"):
+        bonus[state["cup"]["final"]["winner"]] += 0.30
+    if state.get("soe") and state["soe"].get("final"):
+        bonus[state["soe"]["final"]["winner"]] += 0.25
+    if state.get("playoffs") and state["playoffs"].get("sb"):
+        bonus[state["playoffs"]["sb"][0]["winner"]] += 0.80
+    return bonus
 
 
 def evolve_ratings(state):
     """
-    Rewritten rating evolution. Key changes from v9:
-      - No mean shift. League average is free to drift.
-      - Draft picks convert on a TIME clock (N+1, N+2, N+3), not gated on winning.
-      - Cap unlocks for ANY team with cap >= threshold; gain scaled by (1 - win_pct).
-      - Age is the anti-winning force: young teams gain from winning, vet teams lose.
-      - Coach is a multiplier on draft/FA gain, not a flat bonus.
-      - Cup/SOE deep runs apply age wear and cap pressure to all participants.
-      - Soft guardrail is opt-in (flag in EVOLVE_CFG), OFF by default.
+    Option B + Option 1 evolution.
+      1. Era shifts + core drift toward target.
+      2. Form decay + win% and title bonuses.
+      3. Z-score normalization to mean 82.0 / stdev 12.0 (clamped 40–99).
+      4. OFF/DEF/SPT deltas preserve original RAW_RATINGS offsets.
     """
-    cfg = EVOLVE_CFG
+    cfg = CYCLE_CFG
     current_ratings = get_season_ratings(state)
     ranked, table = m10_league_table(state)
-
-    cup_champ = state["cup"]["final"]["winner"] if state["cup"] and state["cup"]["final"] else None
-    soe_champ = state["soe"]["final"]["winner"] if state["soe"] and state["soe"]["final"] else None
-    sb_champ = state["playoffs"]["sb"][0]["winner"] if state["playoffs"] and state["playoffs"]["sb"] else None
-
-    t_states = state.get("team_states") or {
-        t: {"age": 27.0, "cap": 0.50, "coach": 0.0,
-            "draft_pipeline": [], "prev_win_pct": 0.50}
-        for t in TEAMS
-    }
+    cycles = _get_team_cycles(state)
 
     rng = random.Random(subseed(state["run_seed"], f"S{state['season']}:evolve"))
-
-    perf_delta = _compute_perf_deltas(state, current_ratings)
-    cup_depth, soe_depth = _count_deep_runs(state)
-
-    num_teams = len(ranked)
-    draft_slots = cfg["draft_pick_slots"]
+    title_bonus = _compute_title_bonus(state)
 
     new_ratings = {}
     deltas = {}
-    new_states = {}
 
+    # ---- Pass 1: update each team's core / target / form ----
+    raw_scores = {}
     for rank_idx, team in enumerate(ranked):
-        ts = t_states[team]
-        prev_r = current_ratings[team]
-        prev_ov = prev_r.Overall
+        c = cycles[team]
         rec = table[team]
         gp = max(1, rec["w"] + rec["d"] + rec["l"])
         win_pct = (rec["w"] + 0.5 * rec["d"]) / gp
 
-        delta = perf_delta[team]
-
-        # -------- 1. Draft pipeline: convert prior picks on a TIME clock --------
-        # Each entry in draft_pipeline is {"gain": float, "unlock_in": int seasons}
-        # We decrement unlock_in; when <= 0, the gain lands (with bust chance).
-        remaining_pipeline = []
-        for pick in ts["draft_pipeline"]:
-            pick["unlock_in"] -= 1
-            if pick["unlock_in"] <= 0:
-                if rng.random() >= cfg["draft_bust_chance"]:
-                    draft_gain = pick["gain"] * (1.0 + ts["coach"] * cfg["coach_draft_boost"])
-                    delta += draft_gain
-            else:
-                remaining_pipeline.append(pick)
-        ts["draft_pipeline"] = remaining_pipeline
-
-        # -------- 2. Generate NEW draft picks for bottom of league --------
-        if rank_idx >= num_teams - draft_slots:
-            # Worst team (last rank_idx) gets highest weight
-            slot_pos = (rank_idx - (num_teams - draft_slots)) / max(1, draft_slots - 1)  # 0..1
-            pick_strength = cfg["draft_pick_scaling"] * (1.0 - slot_pos) + 0.1
-            # Schedule picks to land in years N+1, N+2, N+3
-            ts["draft_pipeline"].append({
-                "gain": cfg["draft_year1_gain"] * pick_strength,
-                "unlock_in": 1,
-            })
-            ts["draft_pipeline"].append({
-                "gain": cfg["draft_year2_gain"] * pick_strength,
-                "unlock_in": 2,
-            })
-            ts["draft_pipeline"].append({
-                "gain": cfg["draft_year3_gain"] * pick_strength,
-                "unlock_in": 3,
-            })
-
-        # -------- 3. Age dynamics: natural turnover + winning wear --------
-        ts["age"] += 1.0
-        # Natural turnover pulls toward a target determined by team's station
-        target_age = 25.2 if rank_idx >= num_teams - 12 else 27.2
-        turnover = cfg["age_natural_turnover"]
-        ts["age"] -= turnover * (ts["age"] - target_age)
-
-        # Anti-winning force: veteran cores wear down from winning
-        if ts["age"] > cfg["age_vet_threshold"]:
-            vet_excess = ts["age"] - cfg["age_vet_threshold"]
-            win_factor = max(0.0, win_pct - 0.45)  # only above .450
-            delta -= cfg["age_win_vet_loss_per_yr"] * vet_excess * (0.5 + win_factor * 2.0)
-        elif ts["age"] < cfg["age_young_threshold"]:
-            # Young cores benefit from winning (development)
-            win_factor = max(0.0, win_pct - 0.40)
-            delta += cfg["age_win_young_gain"] * win_factor
-
-        # -------- 4. Cup/SOE deep run wear (applies to ALL participants) --------
-        delta -= cup_depth[team] * cfg["cup_deep_run_age_wear"] * 0.1
-        ts["age"] += cup_depth[team] * cfg["cup_deep_run_age_wear"] * 0.15
-        ts["cap"] = round(clamp(ts["cap"] + cup_depth[team] * cfg["cup_deep_run_cap_cost"] * 0.5, 0.05, 1.00), 2)
-
-        delta -= soe_depth[team] * cfg["soe_deep_run_age_wear"] * 0.1
-        ts["age"] += soe_depth[team] * cfg["soe_deep_run_age_wear"] * 0.15
-        ts["cap"] = round(clamp(ts["cap"] + soe_depth[team] * cfg["soe_deep_run_cap_cost"] * 0.5, 0.05, 1.00), 2)
-
-        ts["age"] = round(clamp(ts["age"], 22.5, 34.0), 2)
-
-        # -------- 5. Cap: winners retain (spend), losers accumulate --------
-        if win_pct >= 0.55:
-            ts["cap"] = round(max(0.05, ts["cap"] - cfg["cap_win_retain"]), 2)
-        else:
-            ts["cap"] = round(min(1.00, ts["cap"] + cfg["cap_loss_save"]), 2)
-
-        # -------- 6. Free agency: ANY team with cap >= threshold can spend --------
-        # Gain scaled by (1 - win_pct) so bad teams extract more value per cap dollar.
-        if ts["cap"] >= cfg["fa_unlock_threshold"]:
-            badness = clamp(1.0 - win_pct, 0.0, 1.0)
-            fa_gain = (
-                cfg["fa_gain_per_cap"]
-                * ts["cap"]
-                * (0.5 + cfg["fa_bad_team_bonus"] * badness)
-                * (1.0 + ts["coach"] * cfg["coach_fa_boost"])
+        # Era shift
+        if rng.random() < cfg["era_shift_chance"]:
+            c["target"] = round(
+                clamp(
+                    rng.gauss(cfg["target_mean"], cfg["target_stdev"]),
+                    cfg["hard_floor"], cfg["hard_ceiling"],
+                ),
+                4,
             )
-            delta += fa_gain
-            ts["cap"] = round(max(0.05, ts["cap"] - cfg["fa_cap_cost"]), 2)
-            # Signing veterans nudges age up slightly
-            ts["age"] = round(clamp(ts["age"] + 0.20, 22.5, 34.0), 2)
 
-        # -------- 7. Coaching evolution (slow, poachable) --------
-        if win_pct >= 0.58:
-            ts["coach"] = round(clamp(ts["coach"] + 0.008, -0.06, 0.06), 4)
-        elif win_pct <= 0.38 and rng.random() < 0.30:
-            ts["coach"] = round(clamp(rng.gauss(0.0, 0.03), -0.06, 0.06), 4)
-
-        ts["prev_win_pct"] = win_pct
-
-        # -------- 8. Soft guardrail (opt-in) & hard clamp --------
-        delta = _apply_soft_guardrail(delta, prev_ov)
-        delta = clamp(delta, -3.0, 3.5)
-
-        final_ov = round(clamp(prev_ov + delta, cfg["hard_floor"], cfg["hard_ceiling"]), 2)
-        actual_shift = round(final_ov - prev_ov, 2)
-        deltas[team] = actual_shift
-        new_ratings[team] = Ratings(
-            OFF=round(clamp(prev_r.OFF + actual_shift, cfg["hard_floor"], cfg["hard_ceiling"]), 2),
-            DEF=round(clamp(prev_r.DEF + actual_shift, cfg["hard_floor"], cfg["hard_ceiling"]), 2),
-            SPT=round(clamp(prev_r.SPT + actual_shift, cfg["hard_floor"], cfg["hard_ceiling"]), 2),
-            Overall=final_ov,
+        # Core drift toward target
+        c["core"] = round(
+            c["core"] + cfg["drift_rate"] * (c["target"] - c["core"]),
+            4,
         )
-        new_states[team] = ts
 
-    # -------- 9. Coaching poach pass (offseason) --------
-    # Top coaches on bad teams migrate to good teams with some probability.
-    try:
-        worst_quarter = ranked[int(num_teams * 0.75):]
-        best_quarter = ranked[: int(num_teams * 0.25)]
-        for bad_team in worst_quarter:
-            src = new_states[bad_team]
-            if src["coach"] >= cfg["coach_poach_threshold"] and rng.random() < cfg["coach_poach_chance"]:
-                target = best_quarter[rng.next_int(0, len(best_quarter) - 1)]
-                dst = new_states[target]
-                # Coach swaps teams; origin gets a reset coach
-                dst["coach"] = round(clamp(dst["coach"] + src["coach"] * 0.5, -0.06, 0.06), 4)
-                src["coach"] = round(clamp(rng.gauss(0.0, 0.03), -0.06, 0.06), 4)
-    except Exception:
-        pass
+        # Form decay then performance adjustment
+        c["form"] = c["form"] * (1.0 - cfg["form_decay"])
+        c["form"] += (win_pct - 0.50) * 2.0
+        c["form"] += title_bonus[team]
+        c["form"] = round(
+            clamp(c["form"], -cfg["form_cap"], cfg["form_cap"]),
+            4,
+        )
 
-    state["team_states"] = new_states
+        raw_scores[team] = c["core"] + c["form"]
 
+    # ---- Pass 2: Z-score normalize raw_scores to mean 82 / stdev 12 ----
+    vals = [raw_scores[t] for t in TEAMS]
+    mean = sum(vals) / len(vals)
+    var = sum((v - mean) ** 2 for v in vals) / max(1, len(vals) - 1)
+    stdev = var ** 0.5 if var > 0 else 1.0
+
+    normalized = {}
+    for t in TEAMS:
+        z = (raw_scores[t] - mean) / stdev
+        normalized[t] = clamp(
+            cfg["target_mean"] + z * cfg["target_stdev"],
+            cfg["hard_floor"], cfg["hard_ceiling"],
+        )
+
+    # ---- Pass 3: apply delta, preserve RAW_RATINGS OFF/DEF/SPT offsets ----
+    for t in TEAMS:
+        prev_r = current_ratings[t]
+        prev_ov = prev_r.Overall
+        new_ov = round(normalized[t], 2)
+        shift = new_ov - prev_ov
+
+        base_off = BASE_RATINGS[t].OFF
+        base_def = BASE_RATINGS[t].DEF
+        base_spt = BASE_RATINGS[t].SPT
+        base_ov = BASE_RATINGS[t].Overall
+
+        off_off = base_off - base_ov
+        def_off = base_def - base_ov
+        spt_off = base_spt - base_ov
+
+        new_ratings[t] = Ratings(
+            OFF=round(clamp(new_ov + off_off, cfg["hard_floor"], cfg["hard_ceiling"]), 2),
+            DEF=round(clamp(new_ov + def_off, cfg["hard_floor"], cfg["hard_ceiling"]), 2),
+            SPT=round(clamp(new_ov + spt_off, cfg["hard_floor"], cfg["hard_ceiling"]), 2),
+            Overall=new_ov,
+        )
+        deltas[t] = round(shift, 2)
+
+    st.session_state["TEAM_CYCLES"] = cycles
     return new_ratings, deltas
 
 
 # ============================================================
-# ALL-TIME STATS TRACKER (unchanged)
+# ALL-TIME STATS TRACKER
 # ============================================================
 def update_all_time_stats(history_entry):
     if "All_Time_Stats" not in st.session_state:
@@ -1647,7 +1424,7 @@ def update_all_time_stats(history_entry):
 
 
 # ============================================================
-# RESULTS DISPLAY HELPERS (unchanged)
+# RESULTS DISPLAY HELPERS
 # ============================================================
 def show_games(games):
     if not games:
@@ -1841,13 +1618,16 @@ def show_matchup_previews(matchups, label="Upcoming Matchups", seeds=None, is_pl
 # ============================================================
 st.set_page_config(page_title="LCT Mode 10 Simulator", page_icon="🏈", layout="wide")
 st.title("🏈 LCT Incremental Season Simulator")
-st.caption("Phase 3 — Ungated Draft/Cap + Age-Driven Lifecycle + Optional Soft Guardrail")
+st.caption("Option B + Option 1 — Pure Rating Evolution (bell-curve equilibrium, preserved team identities)")
 
 if "CURRENT_WEATHER" not in st.session_state:
     st.session_state["CURRENT_WEATHER"] = "Random"
 
 if "GLOBAL_RATINGS" not in st.session_state:
     st.session_state["GLOBAL_RATINGS"] = clone_ratings_map(BASE_RATINGS)
+
+if "TEAM_CYCLES" not in st.session_state:
+    st.session_state["TEAM_CYCLES"] = None
 
 if "history" not in st.session_state:
     st.session_state["history"] = []
@@ -1880,14 +1660,6 @@ with st.sidebar:
 
     st.divider()
     sim_count = st.number_input("Seasons to Simulate at once", min_value=1, max_value=1000, value=1, step=1)
-
-    st.divider()
-    st.subheader("Evolution Config")
-    EVOLVE_CFG["enable_soft_guardrail"] = st.checkbox(
-        "Enable soft guardrail (tail diminishing returns)",
-        value=EVOLVE_CFG["enable_soft_guardrail"],
-        help="OFF by default. Test with it off first. Flip on only if 1000-season runs show inflation.",
-    )
 
     st.divider()
 
@@ -2032,6 +1804,7 @@ if st.sidebar.button("🔄 Reset Career (delete all)", use_container_width=True)
     st.session_state["next_season"] = 1
     st.session_state[MODE10_KEY] = None
     st.session_state[LIVE_KEY] = None
+    st.session_state["TEAM_CYCLES"] = None
     st.session_state["All_Time_Stats"] = {
         "H2H": {},
         "Titles": {t: {"League": 0, "Cup": 0, "SOE": 0, "SB": 0} for t in TEAMS},
@@ -2040,7 +1813,7 @@ if st.sidebar.button("🔄 Reset Career (delete all)", use_container_width=True)
     st.rerun()
 
 # ============================================================
-# RENDER TABS (unchanged from original)
+# RENDER TABS
 # ============================================================
 with tabs[0]:
     if st.session_state["history"]:
@@ -2196,7 +1969,7 @@ with tabs[2]:
             "Min": round(min(vals), 2),
             "Max": round(max(vals), 2),
         })
-        st.caption("Target: stdev 10–14. v9 stdev was ~3.5 (compressed).")
+        st.caption("Target: mean 82.0, stdev 12.0 (10–14 spread).")
     else:
         st.info("No seasons simulated yet.")
 
@@ -2217,7 +1990,7 @@ with tabs[3]:
         st.info("No data to download.")
 
 # ============================================================
-# TAB 5: LIVE COMPETITION (unchanged)
+# TAB 5: LIVE COMPETITION
 # ============================================================
 with tabs[4]:
     st.header("🎮 Live Competition")
