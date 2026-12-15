@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from datetime import date, timedelta
 import random
 import io
@@ -19,6 +19,7 @@ MASTER_SCHEDULE_PATH = "master_schedule.json"
 MODE10_KEY = "mode10_season"
 LIVE_KEY = "live_season_state"
 MASK64 = (1 << 64) - 1
+SAVE_FORMAT_VERSION = 1
 
 # ---- Evolution tuning knobs (Option B + Option 1: pure rating evolution) ----
 CYCLE_CFG = {
@@ -29,7 +30,7 @@ CYCLE_CFG = {
     "form_decay": 0.50,         # momentum fade per offseason
     "form_cap": 3.0,            # max |form|
     "hard_floor": 40.0,
-    "hard_ceiling": 99.0,
+    "hard_ceiling": 99.99,      # A7: raised from 99 to allow top-end differentiation
 }
 
 # ---- Career Rating tuning knobs (computed at display time) ----
@@ -60,13 +61,13 @@ CAREER_CFG = {
     "appear_streak_rate": 1.5,
     "appear_streak_cap": 15,
 
-    # Droughts
-    "appear_drought_threshold": 4,
-    "appear_drought_rate": 2.0,
-    "appear_drought_cap": 25,
-    "win_drought_threshold": 5,
-    "win_drought_rate": 1.5,
-    "win_drought_cap": 20,
+    # Droughts (A1–A6)
+    "appear_drought_threshold": 6,   # A5: 4 -> 6
+    "appear_drought_rate": 1.0,      # A3: 2.0 -> 1.0
+    "appear_drought_cap": 8,         # A1: 25 -> 8
+    "win_drought_threshold": 7,      # A6: 5 -> 7
+    "win_drought_rate": 0.75,        # A4: 1.5 -> 0.75
+    "win_drought_cap": 6,            # A2: 20 -> 6
 
     # Final normalization
     "final_mean": 50.0,
@@ -1301,7 +1302,7 @@ def evolve_ratings(state):
     Option B + Option 1 evolution.
       1. Era shifts + core drift toward target.
       2. Form decay + win% and title bonuses.
-      3. Z-score normalization to mean 82.0 / stdev 12.0 (clamped 40–99).
+      3. Z-score normalization to mean 82.0 / stdev 12.0 (clamped 40–99.99).
       4. OFF/DEF/SPT deltas preserve original RAW_RATINGS offsets.
     """
     cfg = CYCLE_CFG
@@ -1785,7 +1786,89 @@ ANALYTICS_COLUMNS = [
     "LG", "Cup", "SOE", "SB", "Total", "Playoffs",
     "Avg LG", "Cup KO", "SOE SF",
     "S", "T", "R", "C", "P",
+    # B1–B5 new columns
+    "Longest Title Drought", "Longest Playoff Streak",
+    "Playoff Win Rate", "Cup KO Win Rate",
+    "Double+ Crowns",
 ]
+
+
+def _longest_title_drought(history, team):
+    """Longest gap (in seasons) between any two titles of any kind.
+    If a team won only once, gap = total seasons before + after that title.
+    If never won, gap = total seasons (or 0 if no history)."""
+    n = len(history)
+    if n == 0:
+        return 0
+    title_seasons = []
+    for h in history:
+        if team in (h["League Champ"], h["Cup Champ"], h["SOE Champ"], h["SB Champ"]):
+            title_seasons.append(h["Season"])
+    if not title_seasons:
+        return n
+    if len(title_seasons) == 1:
+        # gap before first + after last
+        return (title_seasons[0] - history[0]["Season"]) + (history[-1]["Season"] - title_seasons[0])
+    gaps = [title_seasons[i + 1] - title_seasons[i] for i in range(len(title_seasons) - 1)]
+    return max(gaps)
+
+
+def _longest_playoff_streak(history, team):
+    """Longest consecutive run of seasons qualifying for playoffs."""
+    best = 0
+    cur = 0
+    for h in history:
+        if team in h["Playoff Data"]["seeds"].values():
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
+
+
+def _playoff_win_rate(history, team):
+    wins = 0
+    games = 0
+    for h in history:
+        p = h["Playoff Data"]
+        for stage in ["wc", "div", "bc", "sb"]:
+            for g in p.get(stage) or []:
+                if team in (g["home_team"], g["away_team"]):
+                    games += 1
+                    if g["winner"] == team:
+                        wins += 1
+    return round(wins / games, 3) if games > 0 else 0.0
+
+
+def _cup_ko_win_rate(history, team):
+    wins = 0
+    played = 0
+    for h in history:
+        cup = h["Cup Data"]
+        for stage in ["r16", "qf", "sf"]:
+            for series in cup.get(stage) or []:
+                if team in series["matchup"].split(" vs "):
+                    played += 1
+                    if series["winner"] == team:
+                        wins += 1
+        # final is a single game
+        final = cup.get("final")
+        if final and team in (final["home_team"], final["away_team"]):
+            played += 1
+            if final["winner"] == team:
+                wins += 1
+    return round(wins / played, 3) if played > 0 else 0.0
+
+
+def _double_plus_crowns(history, team):
+    """Count of seasons where the team won 2+ of the four trophies."""
+    count = 0
+    for h in history:
+        n = sum(1 for k in ["League Champ", "Cup Champ", "SOE Champ", "SB Champ"] if h[k] == team)
+        if n >= 2:
+            count += 1
+    return count
 
 
 def build_analytics_df(history, current_ratings, career=None):
@@ -1851,11 +1934,102 @@ def build_analytics_df(history, current_ratings, career=None):
             "R": c.get("R_avg", 0.0),
             "C": c.get("C_avg", 0.0),
             "P": c.get("P_avg", 0.0),
+            "Longest Title Drought": _longest_title_drought(history, team),
+            "Longest Playoff Streak": _longest_playoff_streak(history, team),
+            "Playoff Win Rate": _playoff_win_rate(history, team),
+            "Cup KO Win Rate": _cup_ko_win_rate(history, team),
+            "Double+ Crowns": _double_plus_crowns(history, team),
         })
 
     df = pd.DataFrame(rows)[ANALYTICS_COLUMNS]
     df = df.sort_values("Career", ascending=False).reset_index(drop=True)
     return df
+
+
+# ============================================================
+# SAVE / LOAD (Option B) — JSON with tuple-key encoding
+# ============================================================
+def _encode_state_for_save():
+    """Serialize the full career state to a JSON-safe dict."""
+    ratings_map = st.session_state.get("GLOBAL_RATINGS", BASE_RATINGS)
+    ratings_serial = {
+        t: {
+            "OFF": r.OFF, "DEF": r.DEF, "SPT": r.SPT, "Overall": r.Overall,
+        }
+        for t, r in ratings_map.items()
+    }
+
+    cycles = st.session_state.get("TEAM_CYCLES")
+    if cycles is not None:
+        cycles_serial = {t: dict(v) for t, v in cycles.items()}
+    else:
+        cycles_serial = None
+
+    # All_Time_Stats has tuple keys in H2H -> encode as "A|B" strings
+    ats = st.session_state.get("All_Time_Stats", {})
+    h2h_serial = {}
+    for (a, b), comps in ats.get("H2H", {}).items():
+        h2h_serial[f"{a}|{b}"] = comps
+
+    ats_serial = {
+        "H2H": h2h_serial,
+        "Titles": {t: dict(v) for t, v in ats.get("Titles", {}).items()},
+        "Playoff_Apps": dict(ats.get("Playoff_Apps", {})),
+    }
+
+    payload = {
+        "format_version": SAVE_FORMAT_VERSION,
+        "history": st.session_state.get("history", []),
+        "global_ratings": ratings_serial,
+        "team_cycles": cycles_serial,
+        "all_time_stats": ats_serial,
+        "next_season": st.session_state.get("next_season", 1),
+        "current_weather": st.session_state.get("CURRENT_WEATHER", "Random"),
+        "live_state": st.session_state.get(LIVE_KEY),
+    }
+    return payload
+
+
+def _decode_state_from_save(payload):
+    """Restore full career state from a JSON dict. Returns (ok, error_msg)."""
+    if not isinstance(payload, dict):
+        return False, "Invalid save file: not a JSON object."
+    if payload.get("format_version") != SAVE_FORMAT_VERSION:
+        return False, f"Unsupported save format version: {payload.get('format_version')}"
+
+    try:
+        history = payload.get("history", [])
+        st.session_state["history"] = history
+
+        ratings_serial = payload.get("global_ratings", {})
+        restored_ratings = {}
+        for t, d in ratings_serial.items():
+            restored_ratings[t] = Ratings(
+                float(d["OFF"]), float(d["DEF"]), float(d["SPT"]), float(d["Overall"])
+            )
+        st.session_state["GLOBAL_RATINGS"] = restored_ratings if restored_ratings else clone_ratings_map(BASE_RATINGS)
+
+        st.session_state["TEAM_CYCLES"] = payload.get("team_cycles")
+
+        ats_serial = payload.get("all_time_stats", {})
+        h2h = {}
+        for key, comps in ats_serial.get("H2H", {}).items():
+            a, b = key.split("|", 1)
+            h2h[(a, b)] = comps
+        st.session_state["All_Time_Stats"] = {
+            "H2H": h2h,
+            "Titles": ats_serial.get("Titles", {t: {"League": 0, "Cup": 0, "SOE": 0, "SB": 0} for t in TEAMS}),
+            "Playoff_Apps": ats_serial.get("Playoff_Apps", {t: 0 for t in TEAMS}),
+        }
+
+        st.session_state["next_season"] = payload.get("next_season", 1)
+        st.session_state["CURRENT_WEATHER"] = payload.get("current_weather", "Random")
+        st.session_state[LIVE_KEY] = payload.get("live_state")
+        st.session_state[_CAREER_CACHE_KEY] = None
+    except Exception as e:
+        return False, f"Failed to restore save: {e}"
+
+    return True, ""
 
 
 # ============================================================
@@ -2105,6 +2279,42 @@ with st.sidebar:
 
     st.divider()
     sim_count = st.number_input("Seasons to Simulate at once", min_value=1, max_value=1000, value=1, step=1)
+
+    st.divider()
+
+    # ---------------- Save / Load (Option B) ----------------
+    st.subheader("💾 Save / Load Career")
+
+    save_payload = _encode_state_for_save()
+    save_json = json.dumps(save_payload, separators=(",", ":"))
+    st.download_button(
+        label="⬇️ Download Save",
+        data=save_json.encode("utf-8"),
+        file_name=f"lct_save_S{save_payload.get('next_season', 1)}.json",
+        mime="application/json",
+        use_container_width=True,
+        key="download_save_btn",
+    )
+
+    uploaded_save = st.file_uploader(
+        "📂 Upload Save File",
+        type=["json"],
+        key="upload_save_file",
+        label_visibility="collapsed",
+    )
+    if uploaded_save is not None:
+        if st.button("Load Save", key="load_save_btn", use_container_width=True):
+            try:
+                raw = uploaded_save.read().decode("utf-8")
+                payload = json.loads(raw)
+                ok, err = _decode_state_from_save(payload)
+                if ok:
+                    st.success("Save loaded! Reloading...")
+                    st.rerun()
+                else:
+                    st.error(err)
+            except Exception as e:
+                st.error(f"Could not read save file: {e}")
 
     st.divider()
 
@@ -2408,7 +2618,12 @@ with tabs[2]:
             "It uses the per-season S_t formula (trophies + deep runs + consistency − drought penalties), "
             "averaged across all seasons and z-score normalized to mean 50 / stdev 12, clamped 0–100. "
             "Avg LG = average league finishing position. Cup KO = seasons qualified for Cup R16. "
-            "SOE SF = seasons reached SOE semifinal. See CAREER_CFG for all point values."
+            "SOE SF = seasons reached SOE semifinal. "
+            "Longest Title Drought = longest gap between any two titles. "
+            "Longest Playoff Streak = longest run of playoff qualifications. "
+            "Playoff Win Rate = playoff wins / playoff games. "
+            "Cup KO Win Rate = Cup KO series wins / series played. "
+            "Double+ Crowns = seasons with 2+ trophies."
         )
 
         # League distribution stats (ratings)
@@ -2421,7 +2636,7 @@ with tabs[2]:
             "Min": round(min(vals), 2),
             "Max": round(max(vals), 2),
         })
-        st.caption("Target: mean 82.0, stdev 12.0 (10–14 spread).")
+        st.caption("Target: mean 82.0, stdev 12.0 (10–14 spread). Ceiling 99.99.")
     else:
         st.info("No seasons simulated yet.")
 
