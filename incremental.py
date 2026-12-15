@@ -58,7 +58,7 @@ CAREER_CFG = {
     "league_eff_max": 30,           # (League Points / 186) * 30
     "appear_streak_threshold": 3,
     "appear_streak_rate": 1.5,
-    "appear_streak_cap": 25,
+    "appear_streak_cap": 15,
 
     # Droughts
     "appear_drought_threshold": 4,
@@ -70,7 +70,7 @@ CAREER_CFG = {
 
     # Final normalization
     "final_mean": 50.0,
-    "final_stdev": 15.0,
+    "final_stdev": 12.0,
     "final_clamp_lo": 0.0,
     "final_clamp_hi": 100.0,
 }
