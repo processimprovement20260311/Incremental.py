@@ -1778,6 +1778,87 @@ def update_all_time_stats(history_entry):
 
 
 # ============================================================
+# ANALYTICS TABLE BUILDER (shared by Analytics tab & CSV export)
+# ============================================================
+ANALYTICS_COLUMNS = [
+    "Team", "Base", "Current", "Career",
+    "LG", "Cup", "SOE", "SB", "Total", "Playoffs",
+    "Avg LG", "Cup KO", "SOE SF",
+    "S", "T", "R", "C", "P",
+]
+
+
+def build_analytics_df(history, current_ratings, career=None):
+    """Build the canonical Analytics DataFrame (same columns as Ratings.csv)."""
+    if career is None:
+        career = compute_career_ratings(history)
+
+    rows = []
+    for team in TEAMS:
+        wins = [
+            sum(1 for h in history if h[k] == team)
+            for k in ["League Champ", "Cup Champ", "SOE Champ", "SB Champ"]
+        ]
+        total = sum(wins)
+
+        playoff_apps = sum(
+            1 for h in history if team in h["Playoff Data"]["seeds"].values()
+        )
+
+        # Avg LG: average league finishing position across all seasons
+        if history:
+            ranks = [
+                h["Ranked"].index(team) + 1 for h in history
+            ]
+            avg_lg = round(sum(ranks) / len(ranks), 2)
+        else:
+            avg_lg = 0.0
+
+        # Cup KO: seasons where team qualified for the R16 knockout (in cup seeds)
+        cup_ko = sum(
+            1 for h in history
+            if h["Cup Data"].get("seeds") and team in h["Cup Data"]["seeds"]
+        )
+
+        # SOE SF: seasons where team reached the SOE semifinal (incl. finalists)
+        soe_sf = 0
+        for h in history:
+            reached = False
+            for series in h["SOE Data"].get("sf") or []:
+                if team in series["matchup"].split(" vs "):
+                    reached = True
+                    break
+            if reached:
+                soe_sf += 1
+
+        c = career.get(team, {})
+        rows.append({
+            "Team": team,
+            "Base": round(BASE_RATINGS[team].Overall, 2),
+            "Current": round(current_ratings[team].Overall, 2),
+            "Career": c.get("rating", 0.0),
+            "LG": wins[0],
+            "Cup": wins[1],
+            "SOE": wins[2],
+            "SB": wins[3],
+            "Total": total,
+            "Playoffs": playoff_apps,
+            "Avg LG": avg_lg,
+            "Cup KO": cup_ko,
+            "SOE SF": soe_sf,
+            "S": c.get("avg_S", 0.0),
+            "T": c.get("T_avg", 0.0),
+            "R": c.get("R_avg", 0.0),
+            "C": c.get("C_avg", 0.0),
+            "P": c.get("P_avg", 0.0),
+        })
+
+    df = pd.DataFrame(rows)[ANALYTICS_COLUMNS]
+    df = df.sort_values("Career", ascending=False).reset_index(drop=True)
+    return df
+
+
+# ============================================================
 # RESULTS DISPLAY HELPERS
 # ============================================================
 def show_games(games):
@@ -1996,6 +2077,16 @@ if "All_Time_Stats" not in st.session_state:
         "Playoff_Apps": {t: 0 for t in TEAMS},
     }
 
+# Career ratings computed once per rerun (shared by sidebar + analytics + export)
+_CAREER_CACHE_KEY = "_career_cache"
+_hist_len = len(st.session_state["history"])
+_cache = st.session_state.get(_CAREER_CACHE_KEY)
+if _cache is None or _cache.get("len") != _hist_len:
+    _career_data = compute_career_ratings(st.session_state["history"])
+    st.session_state[_CAREER_CACHE_KEY] = {"len": _hist_len, "data": _career_data}
+else:
+    _career_data = _cache["data"]
+
 with st.sidebar:
     st.header("Simulation Settings")
 
@@ -2023,10 +2114,12 @@ with st.sidebar:
     for t in TEAMS:
         base_val = BASE_RATINGS[t].Overall
         curr_val = st.session_state["GLOBAL_RATINGS"][t].Overall
+        career_val = _career_data.get(t, {}).get("rating", 0.0) if _career_data else 0.0
         ratings_list.append({
             "Team": t,
             "Base": round(base_val, 2),
             "Current": round(curr_val, 2),
+            "Career": round(career_val, 2),
         })
 
     df_ratings = pd.DataFrame(ratings_list).sort_values("Current", ascending=False)
@@ -2159,6 +2252,7 @@ if st.sidebar.button("🔄 Reset Career (delete all)", use_container_width=True)
     st.session_state[MODE10_KEY] = None
     st.session_state[LIVE_KEY] = None
     st.session_state["TEAM_CYCLES"] = None
+    st.session_state[_CAREER_CACHE_KEY] = None
     st.session_state["All_Time_Stats"] = {
         "H2H": {},
         "Titles": {t: {"League": 0, "Cup": 0, "SOE": 0, "SB": 0} for t in TEAMS},
@@ -2262,9 +2356,19 @@ with tabs[1]:
         else:
             sel_team = st.selectbox("Select Team", sorted(TEAMS))
             profile_data = []
-            for h in st.session_state["history"]:
+
+            # Precompute running career ratings via prefix slices (O(N^2), fine for typical use)
+            career_by_prefix = {}
+            for i in range(len(st.session_state["history"])):
+                prefix_career = compute_career_ratings(st.session_state["history"][:i + 1])
+                career_by_prefix[i] = prefix_career.get(sel_team, {}).get("rating", 0.0)
+
+            running_current = BASE_RATINGS[sel_team].Overall
+
+            for i, h in enumerate(st.session_state["history"]):
                 rank = h["Ranked"].index(sel_team) + 1
-                delta = h["Deltas"][sel_team]
+                running_current = round(running_current + h["Deltas"][sel_team], 2)
+                career_val = career_by_prefix.get(i, 0.0)
                 cups = [c for c, t in [("League", h["League Champ"]), ("Cup", h["Cup Champ"]), ("SOE", h["SOE Champ"]), ("SB", h["SB Champ"])] if t == sel_team]
 
                 made_playoffs = "No"
@@ -2279,8 +2383,8 @@ with tabs[1]:
 
                 profile_data.append({
                     "Season": h["Season"],
-                    "League Rank": rank,
-                    "Rating Change": round(delta, 2),
+                    "Career Rating": round(career_val, 2),
+                    "Current Rating": running_current,
                     "Championships": ", ".join(cups) if cups else "-",
                     "Playoff Qualification": made_playoffs,
                 })
@@ -2292,44 +2396,19 @@ with tabs[2]:
     if st.session_state["history"]:
         st.header("📊 Analytics Dashboard")
 
-        # --- Career Rating (computed from full history) ---
-        career = compute_career_ratings(st.session_state["history"])
-
-        roi_data = []
-        for team in TEAMS:
-            wins = [sum(1 for h in st.session_state["history"] if h[k] == team) for k in ["League Champ", "Cup Champ", "SOE Champ", "SB Champ"]]
-            total = sum(wins)
-            net = st.session_state["GLOBAL_RATINGS"][team].Overall - BASE_RATINGS[team].Overall
-            playoff_apps = sum(1 for h in st.session_state["history"] if team in h["Playoff Data"]["seeds"].values())
-
-            c = career.get(team, {})
-            roi_data.append({
-                "Team": team,
-                "Career Rating": c.get("rating", 0.0),
-                "Avg S": c.get("avg_S", 0.0),
-                "T avg": c.get("T_avg", 0.0),
-                "R avg": c.get("R_avg", 0.0),
-                "C avg": c.get("C_avg", 0.0),
-                "P avg": c.get("P_avg", 0.0),
-                "Base": round(BASE_RATINGS[team].Overall, 2),
-                "Final": round(st.session_state["GLOBAL_RATINGS"][team].Overall, 2),
-                "Net": round(net, 2),
-                "Lg": wins[0],
-                "Cup": wins[1],
-                "SOE": wins[2],
-                "SB": wins[3],
-                "Playoffs": playoff_apps,
-                "Total": total,
-            })
-
-        df_roi = pd.DataFrame(roi_data).sort_values("Career Rating", ascending=False)
-        st.dataframe(df_roi, hide_index=True, use_container_width=True)
+        df_analytics = build_analytics_df(
+            st.session_state["history"],
+            st.session_state["GLOBAL_RATINGS"],
+            career=_career_data,
+        )
+        st.dataframe(df_analytics, hide_index=True, use_container_width=True)
 
         st.caption(
             "Career Rating is computed from the full season history at display time. "
             "It uses the per-season S_t formula (trophies + deep runs + consistency − drought penalties), "
-            "averaged across all seasons and z-score normalized to mean 50 / stdev 15, clamped 0–100. "
-            "See CAREER_CFG for all point values."
+            "averaged across all seasons and z-score normalized to mean 50 / stdev 12, clamped 0–100. "
+            "Avg LG = average league finishing position. Cup KO = seasons qualified for Cup R16. "
+            "SOE SF = seasons reached SOE semifinal. See CAREER_CFG for all point values."
         )
 
         # League distribution stats (ratings)
@@ -2354,18 +2433,18 @@ with tabs[3]:
             df_std = pd.DataFrame([{"Season": h["Season"], "Rank": i + 1, "Team": t, "Pts": h["Table"][t]["pts"], "Change": h["Deltas"][t]} for h in st.session_state["history"] for i, t in enumerate(h["Ranked"])])
             df_gm = pd.DataFrame([{"Season": h["Season"], "Phase": p, "Away": h[p]["away_team"], "AwayScore": h[p]["away_score"], "Home": h[p]["home_team"], "HomeScore": h[p]["home_score"], "Winner": h[p]["winner"]} for h in st.session_state["history"] for p in ["Cup Final", "SOE Final", "SB Final"]])
 
-            # Career rating summary
-            career = compute_career_ratings(st.session_state["history"])
-            df_career = pd.DataFrame([
-                {"Team": t, **career[t]} for t in TEAMS
-            ]).sort_values("rating", ascending=False)
+            df_ratings_export = build_analytics_df(
+                st.session_state["history"],
+                st.session_state["GLOBAL_RATINGS"],
+                career=_career_data,
+            )
 
             zip_buffer = io.BytesIO()
             with zipfile.ZipFile(zip_buffer, "a", zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("Summary.csv", df_sum.to_csv(index=False))
                 zf.writestr("Standings.csv", df_std.to_csv(index=False))
                 zf.writestr("Finals.csv", df_gm.to_csv(index=False))
-                zf.writestr("CareerRatings.csv", df_career.to_csv(index=False))
+                zf.writestr("Ratings.csv", df_ratings_export.to_csv(index=False))
             st.download_button(label="⬇️ Download ZIP", data=zip_buffer.getvalue(), file_name="lct_history.zip", mime="application/zip")
     else:
         st.info("No data to download.")
