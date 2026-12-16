@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, is_dataclass, asdict
 from datetime import date, timedelta
 import random
 import io
@@ -44,7 +44,7 @@ CAREER_CFG = {
     "repeat_cap": 2.0,
 
     "multi_trophy_bonus": 30,
-    "defending_opener_bonus": 5,
+    "defending_opener_bonus": 0,   # 3D: removed (+5 for defending champ opener win)
 
     "playoff_qualify_pts": 8,
     "playoff_win_pts": 10,
@@ -165,8 +165,7 @@ def lct_format(doy):
 
 
 def lct_sort_key(date_str):
-    """Convert an LCT date string ('Mar 03') into a sortable DOY int.
-    Falls back gracefully if not parseable."""
+    """Convert an LCT date string ('Mar 03') into a sortable DOY int."""
     if not date_str or date_str == "TBD":
         return 9999
     parts = date_str.split()
@@ -508,9 +507,6 @@ def build_league_season_schedule(master, season_num, defending_champ=None):
 
 
 def _split_games_across_days(games, start_doy, end_doy, rng):
-    """Assign games in one round to consecutive LCT days inside [start_doy, end_doy].
-    No team plays twice on the same day (automatic within a single round since each team
-    appears once per round, but verified anyway). Returns last day used."""
     n_days = end_doy - start_doy + 1
     n_games = len(games)
     if n_days <= 0:
@@ -518,14 +514,11 @@ def _split_games_across_days(games, start_doy, end_doy, rng):
             g["date"] = lct_format(start_doy)
         return start_doy
 
-    # Distribute games evenly across available days: base per day + remainder
     if n_games <= n_days:
-        # At most 1 game per day, spread as evenly as possible
         chosen_days = []
         for i in range(n_games):
             offset = int((i + 0.5) * n_days / n_games)
             chosen_days.append(min(n_days - 1, offset))
-        # Deduplicate while keeping order
         seen = set()
         final_days = []
         for d in chosen_days:
@@ -542,7 +535,6 @@ def _split_games_across_days(games, start_doy, end_doy, rng):
             g["date"] = lct_format(start_doy + d_off)
         return start_doy + max(final_days) if final_days else start_doy
 
-    # More games than days: assign consecutive chunks evenly
     base = n_games // n_days
     rem = n_games % n_days
     counts = [base + (1 if i < rem else 0) for i in range(n_days)]
@@ -553,8 +545,6 @@ def _split_games_across_days(games, start_doy, end_doy, rng):
         day_doy = start_doy + d_off
         if c > 0:
             last_used = day_doy
-        # Ensure no team plays twice on this day (within one round, pairs are disjoint,
-        # so this is inherently satisfied; we still assign c games to this day).
         for _ in range(c):
             if idx < n_games:
                 games[idx]["date"] = lct_format(day_doy)
@@ -563,22 +553,12 @@ def _split_games_across_days(games, start_doy, end_doy, rng):
 
 
 def assign_league_dates(schedule, season_num):
-    """Strict round-by-round LCT calendar scheduling per Governance §1 & §2.
-    - Mar 03: opener alone (Round 1, 1 game)
-    - Mar 04–May 22: remaining 15 R1 games + Rounds 2–30
-    - May 23–26: NSO Event (Rounds 31 & 32, 8 games/day)
-    - May 27–32: midseason break (no games)
-    - Jun 01–Aug 26: Rounds 33–61
-    - Aug 27: Round 62 (all 16 games)
-    No single day contains games from two different rounds.
-    """
     r1 = [g for g in schedule if g["round"] == 1]
     r2_to_30 = [g for g in schedule if 2 <= g["round"] <= 30]
     r31_32 = [g for g in schedule if 31 <= g["round"] <= 32]
     r33_to_61 = [g for g in schedule if 33 <= g["round"] <= 61]
     r62 = [g for g in schedule if g["round"] == 62]
 
-    # ---- Opener selection (Mar 03) ----
     if season_num == 1:
         opener = random.choice(r1)
     else:
@@ -589,19 +569,13 @@ def assign_league_dates(schedule, season_num):
         )
 
     opener["date"] = MARQUEE_OPENER_DATE
-
-    # Remaining 15 Round 1 games
     rem_r1 = [g for g in r1 if g is not opener]
 
-    # ---- Window 1: Mar 04 – May 22 (LCT DOY) for rem_r1 + Rounds 2–30 ----
-    win1_start = lct_doy(3, 4)   # Mar 04
-    win1_end = lct_doy(5, 22)    # May 22
+    win1_start = lct_doy(3, 4)
+    win1_end = lct_doy(5, 22)
     total_days_1 = win1_end - win1_start + 1
+    total_games_1 = len(rem_r1) + len(r2_to_30)
 
-    # Total games in window 1: 15 + 29*16 = 479
-    total_games_1 = len(rem_r1) + len(r2_to_30)  # 15 + 464 = 479
-
-    # Build ordered round buckets for window 1
     rounds_w1 = []
     if rem_r1:
         rounds_w1.append(("R1", rem_r1))
@@ -610,11 +584,7 @@ def assign_league_dates(schedule, season_num):
         if games_r:
             rounds_w1.append((f"R{r_num}", games_r))
 
-    # Allocate days to each round proportionally, at least 1 day per round.
-    # 30 buckets total (R1-rem + R2..R30). Use proportional allocation by game count.
     n_buckets = len(rounds_w1)
-    min_days = n_buckets  # at least 1 day per round
-    # Compute base allocation
     alloc = []
     remaining_days = total_days_1
     remaining_games = total_games_1
@@ -635,25 +605,15 @@ def assign_league_dates(schedule, season_num):
         _split_games_across_days(games, cur_doy, end_d, None)
         cur_doy = end_d + 1
 
-    # ---- Window 2: NSO Event May 23–26 (LCT DOY), 32 games, 8 per day ----
     win2_start = lct_doy(5, 23)
-    win2_end = lct_doy(5, 26)  # 4 days
-    # R31 (16 games) then R32 (16 games): 32 games across 4 days = 8/day.
-    # Schedule R31 on May 23–24 (8/day) and R32 on May 25–26 (8/day)
     r31_games = [g for g in r31_32 if g["round"] == 31]
     r32_games = [g for g in r31_32 if g["round"] == 32]
 
     for i, g in enumerate(r31_games):
-        day_doy = win2_start + (i // 8)  # May 23 or May 24
-        g["date"] = lct_format(day_doy)
-
+        g["date"] = lct_format(win2_start + (i // 8))
     for i, g in enumerate(r32_games):
-        day_doy = win2_start + 2 + (i // 8)  # May 25 or May 26
-        g["date"] = lct_format(day_doy)
+        g["date"] = lct_format(win2_start + 2 + (i // 8))
 
-    # ---- May 27–32: midseason break (no games; May has 32 days) ----
-
-    # ---- Window 3: Jun 01 – Aug 26 for Rounds 33–61 ----
     win3_start = lct_doy(6, 1)
     win3_end = lct_doy(8, 26)
     total_days_3 = win3_end - win3_start + 1
@@ -687,7 +647,6 @@ def assign_league_dates(schedule, season_num):
         _split_games_across_days(games, cur_doy, end_d, None)
         cur_doy = end_d + 1
 
-    # ---- Window 4: Round 62 on Aug 27 ----
     for g in r62:
         g["date"] = lct_format(lct_doy(8, 27))
 
@@ -743,12 +702,10 @@ def compute_league_table(schedule, results, tiebreak_rng=None):
             table[a]["d"] += 1
 
     groups = {}
-
     for t in TEAMS:
         groups.setdefault(table[t]["pts"], []).append(t)
 
     ranked = []
-
     for pts in sorted(groups, reverse=True):
         grp = groups[pts]
 
@@ -768,7 +725,6 @@ def compute_league_table(schedule, results, tiebreak_rng=None):
             -h2h_pts(t), -table[t]["gd"],
             -h2h_gd(t), -table[t]["away_pts"],
         ))
-
         ranked.extend(grp)
 
     return ranked, table
@@ -823,7 +779,6 @@ def m10_new_state(seed, season_num=1, defending_champ=None, forced_weather=None,
         season_num,
     )
 
-    # Identify opener teams for D1/D2 boosts
     opener_team = None
     opener_away = None
     for g in schedule:
@@ -871,18 +826,15 @@ def m10_step_league(state, upto_round):
 
     for idx, g in enumerate(state["schedule"]):
         rn = g["round"]
-
         if rn < start or rn > upto_round:
             continue
 
         key = (rn, g["home"], g["away"])
-
         if key in existing:
             continue
 
         subs = game_subs(state["run_seed"], state["season"], "L", idx)
 
-        # D1: defending champ +75 boost in March 3 opener (Season 2+)
         home_boost = 0.0
         away_boost = 0.0
 
@@ -895,7 +847,6 @@ def m10_step_league(state, upto_round):
         ):
             home_boost = 75.0
 
-        # D2: revenge boost (+5) for opener away team in Round 2 (Season 2+ only)
         if (
             state["season"] >= 2
             and g["round"] == 2
@@ -922,7 +873,6 @@ def m10_step_league(state, upto_round):
             state["opener_played"] = True
 
     state["league_next_round"] = upto_round + 1
-
     return state
 
 
@@ -984,7 +934,6 @@ def step_cup_group(state, gi):
             cup["group_results"].append(r)
 
     cup["group_done"][gi] = True
-
     return state
 
 
@@ -1015,7 +964,6 @@ def cup_group_table(cup, gi):
             pts[a] += 1
 
     ordered = sorted(grp, key=lambda t: (-pts[t], -gd[t], -gf[t]))
-
     return ordered, pts, gd, gf
 
 
@@ -1038,11 +986,16 @@ def finalize_cup_groups(state):
     cup["r16_matchups"] = [
         (seeds[i], seeds[15 - i]) for i in range(8)
     ]
-
     return state
 
 
 def play_bo7(state, hi, lo, tag, idx, forced_winner=None):
+    """Governance §3.6 / §3.7:
+    - All 7 games played regardless of when a team clinches.
+    - Higher-seeded team (hi) hosts all 7 games.
+    - Every game must produce a winner (must_win=True).
+    - Series winner = team with most wins after all 7 games.
+    """
     wins = {hi: 0, lo: 0}
     games = []
     ratings = get_season_ratings(state)
@@ -1063,16 +1016,16 @@ def play_bo7(state, hi, lo, tag, idx, forced_winner=None):
 
         wins[r["winner"]] += 1
         games.append(r)
-
-        if wins[hi] == 4 or wins[lo] == 4:
-            break
+        # No early break: all 7 games are played per §3.6
 
     winner = hi if wins[hi] > wins[lo] else lo
+    winner_wins = max(wins[hi], wins[lo])
+    loser_wins = min(wins[hi], wins[lo])
 
     return {
         "winner": winner,
         "matchup": f"{hi} vs {lo}",
-        "series": f"{wins[hi]}-{wins[lo]}",
+        "series": f"{winner_wins}-{loser_wins}",
         "games": games,
     }
 
@@ -1151,7 +1104,6 @@ def step_cup_final(state):
     )
 
     cup["stage"] = "done"
-
     return state
 
 
@@ -1260,7 +1212,6 @@ def step_soe(state, stage):
         soe[f"{next_stage}_matchups"] = next_matchups
 
     soe["stage"] = next_stage
-
     return state
 
 
@@ -1283,7 +1234,6 @@ def step_soe_final(state):
     )
 
     soe["stage"] = "done"
-
     return state
 
 
@@ -1707,19 +1657,11 @@ def compute_career_ratings(history):
         for t in TEAMS
     }
 
-    prev_sb_champ = None
-
     for h in history:
         league_champ = h["League Champ"]
         cup_champ = h["Cup Champ"]
         soe_champ = h["SOE Champ"]
         sb_champ = h["SB Champ"]
-
-        opener_winner = None
-        for g in h.get("All Games") or []:
-            if g.get("date") == MARQUEE_OPENER_DATE:
-                opener_winner = g["winner"]
-                break
 
         for t in TEAMS:
             st_t = state[t]
@@ -1763,8 +1705,13 @@ def compute_career_ratings(history):
             if trophies_won >= 2:
                 T += cfg["multi_trophy_bonus"]
 
-            if prev_sb_champ == t and opener_winner == t:
-                T += cfg["defending_opener_bonus"]
+            # 3D: defending_opener_bonus removed per confirmation
+            if cfg.get("defending_opener_bonus", 0) > 0:
+                opener_winner = None
+                for g in h.get("All Games") or []:
+                    if g.get("date") == MARQUEE_OPENER_DATE:
+                        opener_winner = g["winner"]
+                        break
 
             R = 0.0
             pr = _team_playoff_result(h, t)
@@ -1843,8 +1790,6 @@ def compute_career_ratings(history):
             st_t["R_total"] += R
             st_t["C_total"] += C
             st_t["P_total"] += P
-
-        prev_sb_champ = sb_champ
 
     avg_S = {t: state[t]["S_sum"] / max(1, state[t]["seasons"]) for t in TEAMS}
 
@@ -1965,19 +1910,30 @@ TABLE2_COLUMNS = [
 
 
 def _longest_title_drought(history, team):
+    """Longest stretch of consecutive titleless seasons (before first title,
+    between consecutive titles, or after last title).
+    Back-to-back titles = 0 titleless seasons between them.
+    No titles = total seasons."""
     n = len(history)
     if n == 0:
         return 0
-    title_seasons = []
-    for h in history:
-        if team in (h["League Champ"], h["Cup Champ"], h["SOE Champ"], h["SB Champ"]):
-            title_seasons.append(h["Season"])
+    title_seasons = [
+        i + 1  # 1-indexed season position
+        for i, h in enumerate(history)
+        if team in (h["League Champ"], h["Cup Champ"], h["SOE Champ"], h["SB Champ"])
+    ]
     if not title_seasons:
         return n
-    if len(title_seasons) == 1:
-        return (title_seasons[0] - history[0]["Season"]) + (history[-1]["Season"] - title_seasons[0])
-    gaps = [title_seasons[i + 1] - title_seasons[i] for i in range(len(title_seasons) - 1)]
-    return max(gaps)
+
+    candidates = [
+        title_seasons[0] - 1,                 # seasons before first title
+        n - title_seasons[-1],                # seasons after last title
+    ]
+    for i in range(len(title_seasons) - 1):
+        gap = title_seasons[i + 1] - title_seasons[i] - 1
+        candidates.append(max(0, gap))        # 0 if back-to-back
+
+    return max(candidates)
 
 
 def _longest_playoff_streak(history, team):
@@ -2046,7 +2002,6 @@ def _soe_win_pct(history, team):
 
 
 def _double_crowns(history, team):
-    """Count of seasons where team won League + Cup + SB."""
     count = 0
     for h in history:
         if h["League Champ"] == team and h["Cup Champ"] == team and h["SB Champ"] == team:
@@ -2055,7 +2010,6 @@ def _double_crowns(history, team):
 
 
 def _triple_crowns(history, team):
-    """Count of seasons where team won League + Cup + SOE + SB (all four)."""
     count = 0
     for h in history:
         if (
@@ -2161,7 +2115,6 @@ def build_analytics_tables(history, current_ratings, career=None):
 # SAVE / LOAD (Option B) — JSON with tuple-key encoding
 # ============================================================
 def _encode_override_dict(d):
-    """Encode dict with tuple keys like ('r16', 0) or ('final', 0) to string keys."""
     if not d:
         return {}
     out = {}
@@ -2174,7 +2127,6 @@ def _encode_override_dict(d):
 
 
 def _decode_override_dict(d, int_second=True):
-    """Decode string keys back to tuple keys like ('r16', 0)."""
     if not d:
         return {}
     out = {}
@@ -2193,22 +2145,44 @@ def _decode_override_dict(d, int_second=True):
 
 
 def _sanitize_for_json(obj):
-    """Recursively convert tuples to lists so json.dumps never fails on live_state."""
+    """Recursively convert dataclasses, sets, tuples, and non-string dict keys into JSON-safe structures."""
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return _sanitize_for_json(asdict(obj))
     if isinstance(obj, dict):
         return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_sanitize_for_json(x) for x in obj]
+    if isinstance(obj, set):
+        return [_sanitize_for_json(x) for x in obj]
     return obj
 
 
-def _encode_state_for_save():
-    ratings_map = st.session_state.get("GLOBAL_RATINGS", BASE_RATINGS)
-    ratings_serial = {
+def _serialize_ratings_map(ratings_map):
+    return {
         t: {
             "OFF": r.OFF, "DEF": r.DEF, "SPT": r.SPT, "Overall": r.Overall,
         }
         for t, r in ratings_map.items()
     }
+
+
+def _deserialize_ratings_map(serial_map):
+    out = {}
+    if not serial_map:
+        return out
+    for t, d in serial_map.items():
+        if isinstance(d, dict):
+            out[t] = Ratings(
+                float(d["OFF"]), float(d["DEF"]), float(d["SPT"]), float(d["Overall"])
+            )
+        elif isinstance(d, Ratings):
+            out[t] = d
+    return out
+
+
+def _encode_state_for_save():
+    ratings_map = st.session_state.get("GLOBAL_RATINGS", BASE_RATINGS)
+    ratings_serial = _serialize_ratings_map(ratings_map)
 
     cycles = st.session_state.get("TEAM_CYCLES")
     if cycles is not None:
@@ -2227,11 +2201,13 @@ def _encode_state_for_save():
         "Playoff_Apps": dict(ats.get("Playoff_Apps", {})),
     }
 
-    # Encode live_state safely (including override tuple keys)
     live_raw = st.session_state.get(LIVE_KEY)
     live_serial = None
     if live_raw is not None:
         live_serial = dict(live_raw)
+        # 1A: serialize season_ratings dataclasses and override dicts
+        if isinstance(live_serial.get("season_ratings"), dict):
+            live_serial["season_ratings"] = _serialize_ratings_map(live_serial["season_ratings"])
         live_serial["cup_overrides"] = _encode_override_dict(live_raw.get("cup_overrides", {}))
         live_serial["soe_overrides"] = _encode_override_dict(live_raw.get("soe_overrides", {}))
         live_serial["playoff_overrides"] = _encode_override_dict(live_raw.get("playoff_overrides", {}))
@@ -2260,12 +2236,7 @@ def _decode_state_from_save(payload):
         history = payload.get("history", [])
         st.session_state["history"] = history
 
-        ratings_serial = payload.get("global_ratings", {})
-        restored_ratings = {}
-        for t, d in ratings_serial.items():
-            restored_ratings[t] = Ratings(
-                float(d["OFF"]), float(d["DEF"]), float(d["SPT"]), float(d["Overall"])
-            )
+        restored_ratings = _deserialize_ratings_map(payload.get("global_ratings", {}))
         st.session_state["GLOBAL_RATINGS"] = restored_ratings if restored_ratings else clone_ratings_map(BASE_RATINGS)
 
         st.session_state["TEAM_CYCLES"] = payload.get("team_cycles")
@@ -2286,6 +2257,8 @@ def _decode_state_from_save(payload):
 
         live_loaded = payload.get("live_state")
         if live_loaded is not None:
+            if isinstance(live_loaded.get("season_ratings"), dict):
+                live_loaded["season_ratings"] = _deserialize_ratings_map(live_loaded["season_ratings"])
             live_loaded["cup_overrides"] = _decode_override_dict(live_loaded.get("cup_overrides", {}))
             live_loaded["soe_overrides"] = _decode_override_dict(live_loaded.get("soe_overrides", {}))
             live_loaded["playoff_overrides"] = _decode_override_dict(live_loaded.get("playoff_overrides", {}))
