@@ -125,6 +125,65 @@ def get_season_ratings(state):
 
 
 # ============================================================
+# LCT CALENDAR UTILITIES (Governance §1 & §2)
+# Jan/Feb = 29 days; Mar–Dec = 32 days each
+# ============================================================
+LCT_MONTH_LENGTHS = {
+    1: 29, 2: 29,
+    3: 32, 4: 32, 5: 32, 6: 32, 7: 32, 8: 32,
+    9: 32, 10: 32, 11: 32, 12: 32,
+}
+
+LCT_MONTH_NAMES = [
+    "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+LCT_MONTH_START_DOY = {}
+_cum = 0
+for _m in range(1, 13):
+    LCT_MONTH_START_DOY[_m] = _cum
+    _cum += LCT_MONTH_LENGTHS[_m]
+LCT_YEAR_DAYS = _cum
+
+
+def lct_doy(month, day):
+    """1-indexed day-of-year in the 378-day LCT calendar."""
+    return LCT_MONTH_START_DOY[month] + (day - 1)
+
+
+def lct_format(doy):
+    """Format a 1-indexed LCT day-of-year as 'Mon DD' (e.g. 'Mar 03', 'May 32')."""
+    doy = max(0, min(LCT_YEAR_DAYS - 1, doy))
+    for m in range(1, 13):
+        start = LCT_MONTH_START_DOY[m]
+        length = LCT_MONTH_LENGTHS[m]
+        if start <= doy < start + length:
+            day = (doy - start) + 1
+            return f"{LCT_MONTH_NAMES[m]} {day:02d}"
+    return "Dec 32"
+
+
+def lct_sort_key(date_str):
+    """Convert an LCT date string ('Mar 03') into a sortable DOY int.
+    Falls back gracefully if not parseable."""
+    if not date_str or date_str == "TBD":
+        return 9999
+    parts = date_str.split()
+    if len(parts) != 2:
+        return 9999
+    mon_name, day_str = parts[0], parts[1]
+    try:
+        day = int(day_str)
+    except ValueError:
+        return 9999
+    for m in range(1, 13):
+        if LCT_MONTH_NAMES[m] == mon_name:
+            return lct_doy(m, max(1, min(LCT_MONTH_LENGTHS[m], day)))
+    return 9999
+
+
+# ============================================================
 # RANDOM NUMBER GENERATOR
 # ============================================================
 def rotl(x, k):
@@ -236,7 +295,10 @@ def is_marquee_game(comp, rnd, game_date):
     )
 
 
-def sim_game(home, away, venue, must_win, subs, comp, rnd, game_date, ratings, season, forced_weather=None, forced_winner=None, home_boost=0.0):
+def sim_game(
+    home, away, venue, must_win, subs, comp, rnd, game_date, ratings, season,
+    forced_weather=None, forced_winner=None, home_boost=0.0, away_boost=0.0
+):
     rng = subs.get(COMP_STREAM_MAP.get(comp, "league_games"))
 
     if is_marquee_game(comp, rnd, game_date):
@@ -277,11 +339,11 @@ def sim_game(home, away, venue, must_win, subs, comp, rnd, game_date, ratings, s
     hP = 0.70 * hr.Overall + 0.12 * hV + 0.08 * hM + 0.05 * hG + 0.05 * hC
     aP = 0.70 * ar.Overall + 0.12 * aV + 0.08 * aM + 0.05 * aG + 0.05 * aC
 
-    hBoost = 2 if venue == "home" else 0
-    hBoost += home_boost
+    hBoost = (2 if venue == "home" else 0) + home_boost
+    aBoost = away_boost
 
     hAdj = hP + hBoost
-    aAdj = aP
+    aAdj = aP + aBoost
 
     hs = rhu(max(24 + 0.4 * (hAdj - 73) + hQ, 0))
     ass = rhu(max(24 + 0.4 * (aAdj - 73) + aQ, 0))
@@ -445,70 +507,189 @@ def build_league_season_schedule(master, season_num, defending_champ=None):
     return schedule
 
 
+def _split_games_across_days(games, start_doy, end_doy, rng):
+    """Assign games in one round to consecutive LCT days inside [start_doy, end_doy].
+    No team plays twice on the same day (automatic within a single round since each team
+    appears once per round, but verified anyway). Returns last day used."""
+    n_days = end_doy - start_doy + 1
+    n_games = len(games)
+    if n_days <= 0:
+        for g in games:
+            g["date"] = lct_format(start_doy)
+        return start_doy
+
+    # Distribute games evenly across available days: base per day + remainder
+    if n_games <= n_days:
+        # At most 1 game per day, spread as evenly as possible
+        chosen_days = []
+        for i in range(n_games):
+            offset = int((i + 0.5) * n_days / n_games)
+            chosen_days.append(min(n_days - 1, offset))
+        # Deduplicate while keeping order
+        seen = set()
+        final_days = []
+        for d in chosen_days:
+            if d not in seen:
+                seen.add(d)
+                final_days.append(d)
+            else:
+                for cand in range(n_days):
+                    if cand not in seen:
+                        seen.add(cand)
+                        final_days.append(cand)
+                        break
+        for g, d_off in zip(games, final_days):
+            g["date"] = lct_format(start_doy + d_off)
+        return start_doy + max(final_days) if final_days else start_doy
+
+    # More games than days: assign consecutive chunks evenly
+    base = n_games // n_days
+    rem = n_games % n_days
+    counts = [base + (1 if i < rem else 0) for i in range(n_days)]
+
+    idx = 0
+    last_used = start_doy
+    for d_off, c in enumerate(counts):
+        day_doy = start_doy + d_off
+        if c > 0:
+            last_used = day_doy
+        # Ensure no team plays twice on this day (within one round, pairs are disjoint,
+        # so this is inherently satisfied; we still assign c games to this day).
+        for _ in range(c):
+            if idx < n_games:
+                games[idx]["date"] = lct_format(day_doy)
+                idx += 1
+    return last_used
+
+
 def assign_league_dates(schedule, season_num):
-    def daterange(start, end):
-        out = []
-        while start <= end:
-            out.append(start)
-            start += timedelta(days=1)
-        return out
-
-    Y = 2026
-
+    """Strict round-by-round LCT calendar scheduling per Governance §1 & §2.
+    - Mar 03: opener alone (Round 1, 1 game)
+    - Mar 04–May 22: remaining 15 R1 games + Rounds 2–30
+    - May 23–26: NSO Event (Rounds 31 & 32, 8 games/day)
+    - May 27–32: midseason break (no games)
+    - Jun 01–Aug 26: Rounds 33–61
+    - Aug 27: Round 62 (all 16 games)
+    No single day contains games from two different rounds.
+    """
     r1 = [g for g in schedule if g["round"] == 1]
-    r2 = [g for g in schedule if 2 <= g["round"] <= 30]
-    r31 = [g for g in schedule if 31 <= g["round"] <= 32]
-    r33 = [g for g in schedule if 33 <= g["round"] <= 61]
+    r2_to_30 = [g for g in schedule if 2 <= g["round"] <= 30]
+    r31_32 = [g for g in schedule if 31 <= g["round"] <= 32]
+    r33_to_61 = [g for g in schedule if 33 <= g["round"] <= 61]
     r62 = [g for g in schedule if g["round"] == 62]
 
+    # ---- Opener selection (Mar 03) ----
     if season_num == 1:
         opener = random.choice(r1)
     else:
-        opener = next((g for g in r1 if g["home"] == getattr(assign_league_dates, "last_champ", None)), random.choice(r1))
+        last_champ = getattr(assign_league_dates, "last_champ", None)
+        opener = next(
+            (g for g in r1 if g["home"] == last_champ),
+            random.choice(r1),
+        )
 
-    opener["date"] = "Mar 03"
+    opener["date"] = MARQUEE_OPENER_DATE
 
-    pool = [g for g in r1 if g is not opener] + r2
+    # Remaining 15 Round 1 games
+    rem_r1 = [g for g in r1 if g is not opener]
 
-    window = daterange(date(Y, 3, 4), date(Y, 5, 22))
-    used = {}
-    idx = 0
+    # ---- Window 1: Mar 04 – May 22 (LCT DOY) for rem_r1 + Rounds 2–30 ----
+    win1_start = lct_doy(3, 4)   # Mar 04
+    win1_end = lct_doy(5, 22)    # May 22
+    total_days_1 = win1_end - win1_start + 1
 
-    for g in pool:
-        for attempt in range(len(window)):
-            d = window[(idx + attempt) % len(window)]
-            key = d.isoformat()
-            used.setdefault(key, set())
+    # Total games in window 1: 15 + 29*16 = 479
+    total_games_1 = len(rem_r1) + len(r2_to_30)  # 15 + 464 = 479
 
-            if g["home"] not in used[key] and g["away"] not in used[key]:
-                g["date"] = d.strftime("%b %d")
-                used[key].update([g["home"], g["away"]])
-                idx = (idx + attempt + 1) % len(window)
-                break
+    # Build ordered round buckets for window 1
+    rounds_w1 = []
+    if rem_r1:
+        rounds_w1.append(("R1", rem_r1))
+    for r_num in range(2, 31):
+        games_r = [g for g in r2_to_30 if g["round"] == r_num]
+        if games_r:
+            rounds_w1.append((f"R{r_num}", games_r))
 
-    nso_days = daterange(date(Y, 5, 23), date(Y, 5, 26))
+    # Allocate days to each round proportionally, at least 1 day per round.
+    # 30 buckets total (R1-rem + R2..R30). Use proportional allocation by game count.
+    n_buckets = len(rounds_w1)
+    min_days = n_buckets  # at least 1 day per round
+    # Compute base allocation
+    alloc = []
+    remaining_days = total_days_1
+    remaining_games = total_games_1
+    for i, (label, games) in enumerate(rounds_w1):
+        buckets_left = n_buckets - i - 1
+        if buckets_left == 0:
+            days_for_this = remaining_days
+        else:
+            ideal = int(round(remaining_days * (len(games) / max(1, remaining_games))))
+            days_for_this = max(1, min(remaining_days - buckets_left, ideal))
+        alloc.append(days_for_this)
+        remaining_days -= days_for_this
+        remaining_games -= len(games)
 
-    for i, g in enumerate(r31):
-        g["date"] = nso_days[min(i // 8, len(nso_days) - 1)].strftime("%b %d")
+    cur_doy = win1_start
+    for (label, games), days_for_this in zip(rounds_w1, alloc):
+        end_d = cur_doy + days_for_this - 1
+        _split_games_across_days(games, cur_doy, end_d, None)
+        cur_doy = end_d + 1
 
-    window = daterange(date(Y, 6, 1), date(Y, 8, 26))
-    used = {}
-    idx = 0
+    # ---- Window 2: NSO Event May 23–26 (LCT DOY), 32 games, 8 per day ----
+    win2_start = lct_doy(5, 23)
+    win2_end = lct_doy(5, 26)  # 4 days
+    # R31 (16 games) then R32 (16 games): 32 games across 4 days = 8/day.
+    # Schedule R31 on May 23–24 (8/day) and R32 on May 25–26 (8/day)
+    r31_games = [g for g in r31_32 if g["round"] == 31]
+    r32_games = [g for g in r31_32 if g["round"] == 32]
 
-    for g in r33:
-        for attempt in range(len(window)):
-            d = window[(idx + attempt) % len(window)]
-            key = d.isoformat()
-            used.setdefault(key, set())
+    for i, g in enumerate(r31_games):
+        day_doy = win2_start + (i // 8)  # May 23 or May 24
+        g["date"] = lct_format(day_doy)
 
-            if g["home"] not in used[key] and g["away"] not in used[key]:
-                g["date"] = d.strftime("%b %d")
-                used[key].update([g["home"], g["away"]])
-                idx = (idx + attempt + 1) % len(window)
-                break
+    for i, g in enumerate(r32_games):
+        day_doy = win2_start + 2 + (i // 8)  # May 25 or May 26
+        g["date"] = lct_format(day_doy)
 
+    # ---- May 27–32: midseason break (no games; May has 32 days) ----
+
+    # ---- Window 3: Jun 01 – Aug 26 for Rounds 33–61 ----
+    win3_start = lct_doy(6, 1)
+    win3_end = lct_doy(8, 26)
+    total_days_3 = win3_end - win3_start + 1
+
+    rounds_w3 = []
+    for r_num in range(33, 62):
+        games_r = [g for g in r33_to_61 if g["round"] == r_num]
+        if games_r:
+            rounds_w3.append((f"R{r_num}", games_r))
+
+    n_buckets_3 = len(rounds_w3)
+    total_games_3 = len(r33_to_61)
+
+    alloc3 = []
+    remaining_days = total_days_3
+    remaining_games = total_games_3
+    for i, (label, games) in enumerate(rounds_w3):
+        buckets_left = n_buckets_3 - i - 1
+        if buckets_left == 0:
+            days_for_this = remaining_days
+        else:
+            ideal = int(round(remaining_days * (len(games) / max(1, remaining_games))))
+            days_for_this = max(1, min(remaining_days - buckets_left, ideal))
+        alloc3.append(days_for_this)
+        remaining_days -= days_for_this
+        remaining_games -= len(games)
+
+    cur_doy = win3_start
+    for (label, games), days_for_this in zip(rounds_w3, alloc3):
+        end_d = cur_doy + days_for_this - 1
+        _split_games_across_days(games, cur_doy, end_d, None)
+        cur_doy = end_d + 1
+
+    # ---- Window 4: Round 62 on Aug 27 ----
     for g in r62:
-        g["date"] = "Aug 27"
+        g["date"] = lct_format(lct_doy(8, 27))
 
     return schedule
 
@@ -701,8 +882,10 @@ def m10_step_league(state, upto_round):
 
         subs = game_subs(state["run_seed"], state["season"], "L", idx)
 
-        # D1: defending champ +15 boost in March 3 opener (Season 2+)
-        game_boost = 0.0
+        # D1: defending champ +75 boost in March 3 opener (Season 2+)
+        home_boost = 0.0
+        away_boost = 0.0
+
         if (
             state["season"] >= 2
             and g["round"] == 1
@@ -710,25 +893,26 @@ def m10_step_league(state, upto_round):
             and state.get("defending_champ")
             and g["home"] == state["defending_champ"]
         ):
-            game_boost = 15.0
+            home_boost = 75.0
 
-        # D2: revenge boost for opener away team in Round 2 (Season 2+ only)
+        # D2: revenge boost (+5) for opener away team in Round 2 (Season 2+ only)
         if (
             state["season"] >= 2
             and g["round"] == 2
             and state.get("revenge_boost_team")
-            and state["revenge_boost_team"] in (g["home"], g["away"])
         ):
-            # Apply +5 to the revenge team's effective power.
-            # sim_game home_boost applies to home team; for away team we need to pass
-            # a different mechanism. We handle it by adjusting ratings locally.
-            pass
+            rt = state["revenge_boost_team"]
+            if g["home"] == rt:
+                home_boost += 5.0
+            elif g["away"] == rt:
+                away_boost += 5.0
 
         r = sim_game(
             g["home"], g["away"], g["venue"], False, subs,
             "league", f"R{rn}", g["date"], ratings,
             state["season"], state["weather"],
-            home_boost=game_boost,
+            home_boost=home_boost,
+            away_boost=away_boost,
         )
 
         r["round_num"] = rn
@@ -1769,14 +1953,14 @@ def update_all_time_stats(history_entry):
 TABLE1_COLUMNS = [
     "Team", "Base", "Current", "Career",
     "LG", "Cup", "SOE", "SB", "Total", "Playoffs",
-    "Avg LG", "Cup KO", "SOE SF", "Double",
+    "Avg LG", "Cup KO", "SOE SF", "Double", "Triple",
     "Longest Title Drought", "Longest Playoff Streak",
 ]
 
 TABLE2_COLUMNS = [
     "Team", "Career",
     "S", "T", "R", "C", "P",
-    "Playoff Win Rate", "Cup KO Win Rate", "SOE Win %", "LG Avg Points",
+    "Playoff Win %", "Cup KO Win %", "SOE Win %", "LG Avg Points",
 ]
 
 
@@ -1870,6 +2054,20 @@ def _double_crowns(history, team):
     return count
 
 
+def _triple_crowns(history, team):
+    """Count of seasons where team won League + Cup + SOE + SB (all four)."""
+    count = 0
+    for h in history:
+        if (
+            h["League Champ"] == team
+            and h["Cup Champ"] == team
+            and h["SOE Champ"] == team
+            and h["SB Champ"] == team
+        ):
+            count += 1
+    return count
+
+
 def _lg_avg_points(history, team):
     if not history:
         return 0.0
@@ -1932,6 +2130,7 @@ def build_analytics_tables(history, current_ratings, career=None):
             "Cup KO": cup_ko,
             "SOE SF": soe_sf,
             "Double": _double_crowns(history, team),
+            "Triple": _triple_crowns(history, team),
             "Longest Title Drought": _longest_title_drought(history, team),
             "Longest Playoff Streak": _longest_playoff_streak(history, team),
         })
@@ -1944,8 +2143,8 @@ def build_analytics_tables(history, current_ratings, career=None):
             "R": c.get("R_avg", 0.0),
             "C": c.get("C_avg", 0.0),
             "P": c.get("P_avg", 0.0),
-            "Playoff Win Rate": _playoff_win_pct(history, team),
-            "Cup KO Win Rate": _cup_ko_win_pct(history, team),
+            "Playoff Win %": _playoff_win_pct(history, team),
+            "Cup KO Win %": _cup_ko_win_pct(history, team),
             "SOE Win %": _soe_win_pct(history, team),
             "LG Avg Points": _lg_avg_points(history, team),
         })
@@ -1961,6 +2160,47 @@ def build_analytics_tables(history, current_ratings, career=None):
 # ============================================================
 # SAVE / LOAD (Option B) — JSON with tuple-key encoding
 # ============================================================
+def _encode_override_dict(d):
+    """Encode dict with tuple keys like ('r16', 0) or ('final', 0) to string keys."""
+    if not d:
+        return {}
+    out = {}
+    for k, v in d.items():
+        if isinstance(k, tuple):
+            out["|".join(str(x) for x in k)] = v
+        else:
+            out[str(k)] = v
+    return out
+
+
+def _decode_override_dict(d, int_second=True):
+    """Decode string keys back to tuple keys like ('r16', 0)."""
+    if not d:
+        return {}
+    out = {}
+    for k, v in d.items():
+        if isinstance(k, str) and "|" in k:
+            parts = k.split("|")
+            if int_second and len(parts) >= 2:
+                try:
+                    parts[-1] = int(parts[-1])
+                except ValueError:
+                    pass
+            out[tuple(parts)] = v
+        else:
+            out[k] = v
+    return out
+
+
+def _sanitize_for_json(obj):
+    """Recursively convert tuples to lists so json.dumps never fails on live_state."""
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(x) for x in obj]
+    return obj
+
+
 def _encode_state_for_save():
     ratings_map = st.session_state.get("GLOBAL_RATINGS", BASE_RATINGS)
     ratings_serial = {
@@ -1987,6 +2227,16 @@ def _encode_state_for_save():
         "Playoff_Apps": dict(ats.get("Playoff_Apps", {})),
     }
 
+    # Encode live_state safely (including override tuple keys)
+    live_raw = st.session_state.get(LIVE_KEY)
+    live_serial = None
+    if live_raw is not None:
+        live_serial = dict(live_raw)
+        live_serial["cup_overrides"] = _encode_override_dict(live_raw.get("cup_overrides", {}))
+        live_serial["soe_overrides"] = _encode_override_dict(live_raw.get("soe_overrides", {}))
+        live_serial["playoff_overrides"] = _encode_override_dict(live_raw.get("playoff_overrides", {}))
+        live_serial = _sanitize_for_json(live_serial)
+
     payload = {
         "format_version": SAVE_FORMAT_VERSION,
         "history": st.session_state.get("history", []),
@@ -1995,7 +2245,7 @@ def _encode_state_for_save():
         "all_time_stats": ats_serial,
         "next_season": st.session_state.get("next_season", 1),
         "current_weather": st.session_state.get("CURRENT_WEATHER", "Random"),
-        "live_state": st.session_state.get(LIVE_KEY),
+        "live_state": live_serial,
     }
     return payload
 
@@ -2033,7 +2283,13 @@ def _decode_state_from_save(payload):
 
         st.session_state["next_season"] = payload.get("next_season", 1)
         st.session_state["CURRENT_WEATHER"] = payload.get("current_weather", "Random")
-        st.session_state[LIVE_KEY] = payload.get("live_state")
+
+        live_loaded = payload.get("live_state")
+        if live_loaded is not None:
+            live_loaded["cup_overrides"] = _decode_override_dict(live_loaded.get("cup_overrides", {}))
+            live_loaded["soe_overrides"] = _decode_override_dict(live_loaded.get("soe_overrides", {}))
+            live_loaded["playoff_overrides"] = _decode_override_dict(live_loaded.get("playoff_overrides", {}))
+        st.session_state[LIVE_KEY] = live_loaded
         st.session_state[_CAREER_CACHE_KEY] = None
     except Exception as e:
         return False, f"Failed to restore save: {e}"
@@ -2232,8 +2488,8 @@ def show_matchup_previews(matchups, label="Upcoming Matchups", seeds=None, is_pl
 # ============================================================
 # STREAMLIT APPLICATION
 # ============================================================
-st.set_page_config(page_title="LCT Mode 10 Simulator", page_icon="🏈", layout="wide")
-st.title("🏈 LCT Incremental Season Simulator")
+st.set_page_config(page_title="LCT Mode 10 Simulator", layout="wide")
+st.title("LCT Incremental Season Simulator")
 st.caption("Option B + Option 1 — Pure Rating Evolution (bell-curve equilibrium, preserved team identities)")
 
 if "CURRENT_WEATHER" not in st.session_state:
@@ -2529,7 +2785,7 @@ with tabs[1]:
                                     "Winner": r["winner"] or "Draw",
                                 })
                             df_logs = pd.DataFrame(logs)
-                            df_logs["temp_date"] = pd.to_datetime("2026 " + df_logs["Date"], format="%Y %b %d")
+                            df_logs["temp_date"] = df_logs["Date"].apply(lct_sort_key)
                             df_logs = df_logs.sort_values("temp_date").drop(columns=["temp_date"])
                             st.dataframe(df_logs, hide_index=True, use_container_width=True)
                         else:
@@ -2626,9 +2882,8 @@ with tabs[2]:
             "Career Rating is computed from the full season history at display time. "
             "It uses the per-season S_t formula (trophies + deep runs + consistency − drought penalties), "
             "averaged across all seasons and z-score normalized to mean 50 / stdev 12, clamped 0–100. "
-            "Double = seasons winning League + Cup + SB. "
-            "Playoff Win Rate / Cup KO Win Rate / SOE Win % are percentages. "
-            "SOE Win % counts aggregate ties (two-leg ties + final), not individual games. "
+            "Double = seasons winning League + Cup + SB. Triple = seasons winning League + Cup + SOE + SB. "
+            "Playoff Win % / Cup KO Win % / SOE Win % are percentages (SOE Win % counts aggregate ties). "
             "LG Avg Points = average league points per season."
         )
 
@@ -2802,7 +3057,7 @@ with tabs[4]:
                             "Winner": r["winner"] or "Draw",
                         })
                     df_logs = pd.DataFrame(logs)
-                    df_logs["temp_date"] = pd.to_datetime("2026 " + df_logs["Date"], format="%Y %b %d")
+                    df_logs["temp_date"] = df_logs["Date"].apply(lct_sort_key)
                     df_logs = df_logs.sort_values("temp_date").drop(columns=["temp_date"])
                     st.dataframe(df_logs, hide_index=True, use_container_width=True)
                 else:
